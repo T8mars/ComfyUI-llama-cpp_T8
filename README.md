@@ -2,7 +2,9 @@
 
 [中文安装与使用说明](README_zh.md) · [Latest release](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/latest) · [Qwen4 weights](https://huggingface.co/t8star/Qwen4-35B-Uncensor-Comfy)
 
-Run local GGUF language and vision models in ComfyUI. **v1.4.0** adds a native Qwen4 option and same-folder projector selection. It fixes lost external folders and stale models when switching between cached workflows. Node IDs, the seven loader inputs and their defaults remain unchanged.
+Run local GGUF language and vision models in ComfyUI. **[v1.4.1](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/tag/v1.4.1)** fixes lost chat history after offload, stale caches after replacing weights, RGBA input, single-image resizing, JSON parsing and bounding box crops.
+
+v1.4.0 adds a native Qwen4 option and same-folder projector selection. It fixes lost external folders and stale models when switching between cached workflows. Node IDs, the seven loader inputs and their defaults remain unchanged.
 
 ## Installation
 
@@ -57,6 +59,12 @@ local_gguf:
 Active registered paths take precedence. When another extension resets them, this node also checks startup folders, including `--extra-model-paths-config`, without modifying other plugins' settings. Use distinct subfolders for identical filenames. No weight copies or directory links are needed.
 
 For specialized MiniMax H3 prompt enhancement, see the separate [T8 Prompt Enhancer](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8).
+
+## Conversation and batch settings
+
+- Turn on `save_states` to continue a conversation. `force_offload` releases the weights without discarding text history for the same model and session. Old images are not replayed. Switching models, projectors or system instructions starts a new conversation. Use **Llama-cpp Clean States** to clear a `state_uid` (`-1` for all).
+- `one by one` handles original images separately. `images` reads them together. `video` samples at most `max_frames` in order. The latter two apply `max_size` even to a single frame.
+- **Parse JSON** accepts field paths like `rows.0.score`. Leave the path empty for the whole document. For detection, connect `output_list` in `one by one` mode to **JSON to BBoxes**, one JSON array per image. In **BBoxes to BBox**, `image_index` selects an image and `bbox_index` a box (`999` selects all boxes on that image).
 
 ## Resources and credits
 

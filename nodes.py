@@ -4,6 +4,9 @@ import gc
 import json
 import base64
 import random
+import zlib
+import hashlib
+import inspect
 import torch
 
 import numpy as np
@@ -34,6 +37,11 @@ except:
     _MTMD = False
 
 chat_handlers = ["None", "LLaVA-1.5", "LLaVA-1.6", "Moondream2", "nanoLLaVA", "llama3-Vision-Alpha", "MiniCPM-v2.6", "MiniCPM-v4.5", "MiniCPM-v4.5-Thinking"]
+
+try:
+    from llama_cpp.llama_chat_format import MiniCPMv45ChatHandler
+except ImportError:
+    MiniCPMv45ChatHandler = None
 
 try:
     from llama_cpp.llama_chat_format import Gemma3ChatHandler
@@ -102,6 +110,7 @@ class LLAMA_CPP_STORAGE:
     #states = {}
     messages = {}
     sys_prompts = {}
+    history_scope = None
 
     @classmethod
     def clean_state(cls, id=-1):
@@ -109,6 +118,7 @@ class LLAMA_CPP_STORAGE:
             #cls.states.clear()
             cls.messages.clear()
             cls.sys_prompts.clear()
+            cls.history_scope = None
         else:
             #cls.states.pop(f"{id}", None)
             cls.messages.pop(f"{id}", None)
@@ -122,7 +132,10 @@ class LLAMA_CPP_STORAGE:
             pass
             
         try:
-            cls.chat_handler._exit_stack.close()
+            if cls.llm is None and callable(getattr(cls.chat_handler, "close", None)):
+                cls.chat_handler.close()  # Projector allocated but model construction failed.
+            elif hasattr(cls.chat_handler, "_exit_stack"):
+                cls.chat_handler._exit_stack.close()
         except Exception:
             pass
         
@@ -177,7 +190,7 @@ class LLAMA_CPP_STORAGE:
                 case "MiniCPM-v2.6":
                     return MiniCPMv26ChatHandler
                 case "MiniCPM-v4.5"|"MiniCPM-v4.5-Thinking":
-                    return MiniCPMv26ChatHandler
+                    return MiniCPMv45ChatHandler
                 case "Gemma3":
                     return Gemma3ChatHandler
                 case "Gemma4":
@@ -195,12 +208,14 @@ class LLAMA_CPP_STORAGE:
                 case _:
                     raise ValueError(f'Unknow model type: "{chat_handler}"')
         
+        if (config["mmproj"] not in ("None", None, "")
+                and 0 < config["image_max_tokens"] < config["image_min_tokens"]):
+            raise ValueError("image_min_tokens cannot exceed image_max_tokens (0 = automatic).")
         files = cls.selected_files(config)
         model_path = files[0][0]
         mmproj_path = files[1][0] if files[1] else None
         if mmproj_path and config["chat_handler"] == "None":
             raise ValueError("Select a chat_handler for vision (Qwen4 for qwen4exp), or set mmproj to None.")
-        cls.clean(all=True)
         model = config["model"]
         mmproj = config["mmproj"]
         chat_handler = config["chat_handler"]
@@ -213,6 +228,11 @@ class LLAMA_CPP_STORAGE:
         native = chat_handler == "Qwen4"
         cpu_only = native and vram_limit == 0
         handler = None if native else get_chat_handler(chat_handler)
+        if not native and chat_handler != "None" and handler is None:
+            raise ValueError(f"Installed llama-cpp-python does not support {chat_handler}.")
+        # Unloading weights should not erase a saved chat. Never carry it over
+        # to different weights, a replaced projector, or a different template.
+        cls.clean(all=cls.history_scope != (config, files))
 
         if vram_limit != -1 and not cpu_only:
             gguf_layers = get_layer_count(model_path) or 32
@@ -243,17 +263,13 @@ class LLAMA_CPP_STORAGE:
             kwargs = {"clip_model_path": mmproj_path, "verbose": False}
             if chat_handler in ["Qwen3-VL", "Qwen3-VL-Thinking"]:
                 kwargs["force_reasoning"] = think_mode
-                kwargs["image_max_tokens"] = image_max_tokens
-                kwargs["image_min_tokens"] = image_min_tokens
-            elif chat_handler in ["MiniCPM-v4.5", "GLM-4.6V", "Qwen3.5"]:
+            elif chat_handler.removesuffix("-Thinking") in ("MiniCPM-v4.5", "GLM-4.6V", "Qwen3.5"):
                 kwargs["enable_thinking"] = think_mode
-            elif chat_handler == "Gemma4":
-                kwargs["image_max_tokens"] = image_max_tokens
-                kwargs["image_min_tokens"] = image_min_tokens
-
-            if _MTMD:
-                kwargs["image_max_tokens"] = image_max_tokens
-                kwargs["image_min_tokens"] = image_min_tokens
+            if _MTMD or chat_handler in ("Qwen3-VL", "Qwen3-VL-Thinking", "Gemma4"):
+                if image_max_tokens:
+                    kwargs["image_max_tokens"] = image_max_tokens
+                if image_min_tokens:
+                    kwargs["image_min_tokens"] = image_min_tokens
 
             try:
                 cls.chat_handler = handler(**kwargs)
@@ -263,14 +279,18 @@ class LLAMA_CPP_STORAGE:
         else:
             if vram_limit != -1:
                 n_gpu_layers = max(1, int(vram_limit / gguf_layer_size))
-            if handler is not None:
-                cls.chat_handler = handler(verbose=False)
-            else:
-                cls.chat_handler = None
+            # MTMD vision handlers require a projector even for construction.
+            # Without one, let llama.cpp use the GGUF text template.
+            cls.chat_handler = handler(verbose=False) if handler is not None and not _MTMD else None
         
         print(f"[llama-cpp_vlm] Loading model: {model}")
         print(f"[llama-cpp_vlm] n_gpu_layers = {n_gpu_layers}")
-        cls.llm = Llama(model_path, chat_handler=cls.chat_handler, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx, verbose=False)
+        try:
+            cls.llm = Llama(model_path, chat_handler=cls.chat_handler, n_gpu_layers=n_gpu_layers,
+                            n_ctx=n_ctx, verbose=False)
+        except BaseException:
+            cls.clean()
+            raise
         cls.loaded_files = files
         cls.current_config = config.copy()
 
@@ -302,49 +322,56 @@ preset_prompts = {
 }
 preset_tags = list(preset_prompts.keys())
 
-def image2base64(image):
-    img = Image.fromarray(image)
+def frame_rgb(image):
+    # Only remove a channel dimension, never a one-pixel row or column.
+    pixels = np.clip(255.0 * image.detach().cpu().float().numpy(), 0, 255).astype(np.uint8)
+    if pixels.ndim == 3 and pixels.shape[-1] == 1:
+        pixels = pixels[..., 0]
+    return Image.fromarray(pixels).convert("RGB")
+
+
+def image2base64(image, max_size=None):
+    img = frame_rgb(image)
+    if max_size:
+        img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     buffered = io.BytesIO()
     img.save(buffered, format="JPEG", quality=85)
-    img_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
-    return img_base64
+    return base64.b64encode(buffered.getvalue()).decode("ascii")
+
+
+def unpack_code(value, label=""):
+    text = value.strip()
+    if not (text.startswith("```") and text.endswith("```") and len(text) >= 6):
+        return text
+    body = text[3:-3]
+    tag, sep, content = body.partition("\n")
+    if not sep:
+        return body.strip()
+    if label and tag.strip() and tag.strip().casefold() != label.casefold():
+        return text
+    return content.strip()
+
 
 def parse_json(json_str):
-    json_output = json_str.strip().removeprefix("```json").removesuffix("```")
     try:
-        parsed = json.loads(json_output)
-    except Exception as e:
-        raise ValueError(f"Unable to load JSON data!\n{e}")
-    return parsed
+        return json.loads(unpack_code(json_str, "json"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Unable to load JSON data: {exc}") from exc
 
-def scale_image(image: torch.Tensor, max_size: int = 128):
-    resized_frames = []
-    img_np = np.clip(255.0 * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8)
-    img_pil = Image.fromarray(img_np)
-    
-    w, h = img_pil.size
-    scale = min(max_size / max(w, h), 1.0)
-    new_w, new_h = int(w * scale), int(h * scale)
-    img_resized = img_pil.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    
-    return np.array(img_resized)
 
 def qwen3bbox(image, json):
-    img = Image.fromarray(np.clip(255.0 * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
+    height, width = image.shape[:2]
     bboxes = []
     for item in json:
         x0, y0, x1, y1 = item["bbox_2d"]
-        size = 1000
-        x0 = x0 / size * img.width
-        y0 = y0 / size * img.height
-        x1 = x1 / size * img.width
-        y1 = y1 / size * img.height
+        x0, x1 = x0 / 1000 * width, x1 / 1000 * width
+        y0, y1 = y0 / 1000 * height, y1 / 1000 * height
         bboxes.append((x0, y0, x1, y1))
     return bboxes
 
 def draw_bbox(image, json, mode):
     label_colors = {}
-    img = Image.fromarray(np.clip(255.0 * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
+    img = frame_rgb(image)
     draw = ImageDraw.Draw(img)
     
     for item in json:
@@ -408,24 +435,18 @@ class llama_cpp_model_loader:
     FUNCTION = "loadmodel"
     CATEGORY = "llama-cpp-vlm"
     
-    '''
     @classmethod
-    def IS_CHANGED(s, model, mmproj, chat_handler, n_ctx, vram_limit, image_min_tokens, image_max_tokens):
-        if LLAMA_CPP_STORAGE.llm is None:
-            return float("NaN") 
-        
-        custom_config = {
-            "model": model,
-            "mmproj": mmproj,
-            "chat_handler":chat_handler,
-            "n_ctx": n_ctx,
-            "vram_limit": vram_limit,
-            "image_min_tokens": image_min_tokens,
-            "image_max_tokens": image_max_tokens
-        }
-        config_str = json.dumps(custom_config, sort_keys=True, ensure_ascii=False)
-        return config_str
-    '''
+    def IS_CHANGED(cls, model=None, mmproj=None, **kwargs):
+        # The graph cache can skip both loader and inference before ensure_model.
+        # Linked selections have no resolved value at fingerprint time.
+        if not model or mmproj is None:
+            return float("nan")
+        try:
+            files = LLAMA_CPP_STORAGE.selected_files({"model": model, "mmproj": mmproj})
+            return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+        except (ValueError, OSError):
+            return float("nan")  # Give execution a chance to report the full error.
+
     def loadmodel(self, model, mmproj, chat_handler, n_ctx, vram_limit, image_min_tokens, image_max_tokens):
         custom_config = {
             "model": model,
@@ -493,20 +514,43 @@ class llama_cpp_instruct_adv:
     FUNCTION = "process"
     CATEGORY = "llama-cpp-vlm"
     
-    def sanitize_messages(self, messages):
-        clean_messages = messages.copy()
-        for msg in clean_messages:
-            content = msg.get("content")
+    @classmethod
+    def IS_CHANGED(cls, save_states=None, **kwargs):
+        return False if save_states is False else float("nan")
+
+    @staticmethod
+    def sanitize_messages(messages):
+        # Keep prior text and replies, not large image data or fake placeholder images.
+        history = []
+        for msg in messages:
+            content = msg["content"]
             if isinstance(content, list):
-                for item in content:
-                    if isinstance(item, dict) and item.get("type") == "image_url":
-                        item["image_url"]["url"] = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAsTAAALEwEAmpwYAAAADElEQVQImWP4//8/AAX+Av5Y8msOAAAAAElFTkSuQmCC"
-        return clean_messages
-    
-    def process(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode, max_frames, max_size, seed, force_offload, save_states, unique_id, parameters=None, images=None, queue_handler=None):
-        # ComfyUI can return a cached Loader output while a different model is resident.
+                content = "\n".join(item["text"] for item in content if item.get("type") == "text")
+            history.append({"role": msg["role"], "content": content})
+        return history
+
+    def process(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode,
+                max_frames, max_size, seed, force_offload, save_states, unique_id,
+                parameters=None, images=None, queue_handler=None):
         LLAMA_CPP_STORAGE.ensure_model(llama_model)
-        
+        try:
+            return self._infer(llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode,
+                               max_frames, max_size, seed, save_states, unique_id, parameters, images)
+        finally:
+            if force_offload:
+                LLAMA_CPP_STORAGE.clean()
+            elif llama_model["chat_handler"] in ("Qwen3.5", "Qwen3.5-Thinking"):
+                llm = LLAMA_CPP_STORAGE.llm
+                if llm is not None:
+                    llm.n_tokens = 0
+                    if hasattr(getattr(llm, "_ctx", None), "memory_clear"):
+                        llm._ctx.memory_clear(True)
+                    cache = getattr(llm, "_hybrid_cache_mgr", None)
+                    if cache is not None:
+                        cache.clear()
+
+    def _infer(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode,
+               max_frames, max_size, seed, save_states, unique_id, parameters, images):
         if parameters is None:
             parameters = {
                 "max_tokens": 1024,
@@ -524,112 +568,81 @@ class llama_cpp_instruct_adv:
             }
         
         _parameters = parameters.copy()
-        if _MTMD:
-            _parameters.pop("presence_penalty", None)
-        _uid = _parameters.pop("state_uid", None)
-        uid = unique_id.rpartition('.')[-1] if _uid in (None, -1) else _uid
-        
-        last_sys_prompt = LLAMA_CPP_STORAGE.sys_prompts.get(f"{uid}", None)
-        video_input = inference_mode == "video"
-        system_prompts = "请将输入的图片序列当做视频而不是静态帧序列, " + system_prompt if video_input else system_prompt
-        if last_sys_prompt != system_prompts:
-            LLAMA_CPP_STORAGE.clean_state(uid)
-        messages = list(LLAMA_CPP_STORAGE.messages.get(str(uid), [])) if save_states else []
-        if not messages and system_prompts.strip():
-            messages.append({"role": "system", "content": system_prompts})
-        if save_states:
-            LLAMA_CPP_STORAGE.sys_prompts[str(uid)] = system_prompts
-        out1 = ""
-        out2 = []
-        user_content = []
-        if custom_prompt.strip() and "*" not in preset_prompt:
-            user_content.append({"type": "text", "text": custom_prompt})
+        if _MTMD and "presence_penalty" in _parameters:
+            # Some MTMD builds use present_penalty, others support the alias.
+            try:
+                supported = inspect.signature(LLAMA_CPP_STORAGE.llm.create_chat_completion).parameters
+            except (TypeError, ValueError):
+                supported = {}
+            if "presence_penalty" not in supported:
+                penalty = _parameters.pop("presence_penalty")
+                if "present_penalty" in supported:
+                    _parameters.setdefault("present_penalty", penalty)
+        uid = _parameters.pop("state_uid", None)
+        if uid in (None, -1):
+            # Subgraph IDs contain separators and cannot be cast directly to INT.
+            name = str(unique_id)
+            uid = int(name) if name.isdecimal() else 1000000 + zlib.crc32(name.encode())
+        key = str(uid)
+        video = inference_mode == "video"
+        system = ("请将输入的图片序列当做视频而不是静态帧序列, " if video else "") + system_prompt
+        history = []
+        if save_states and LLAMA_CPP_STORAGE.sys_prompts.get(key) == system:
+            history = list(LLAMA_CPP_STORAGE.messages.get(key, []))
+        if not history and system.strip():
+            history.append({"role": "system", "content": system})
+
+        text = custom_prompt
+        if not text.strip() or "*" in preset_prompt:
+            template = preset_prompts[preset_prompt].replace("@", "video" if video else "image")
+            text = template.replace("#", custom_prompt.strip())
+        user_text = {"type": "text", "text": text}
+
+        def complete(content):
+            messages = [*history, {"role": "user", "content": content}]
+            result = LLAMA_CPP_STORAGE.llm.create_chat_completion(
+                messages=messages, seed=seed, **_parameters)
+            try:
+                reply = result["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError) as exc:
+                raise RuntimeError("llama.cpp returned no message content.") from exc
+            if not isinstance(reply, str) or not reply.strip():
+                raise RuntimeError("Empty response content. Check context length and max_tokens.")
+            return reply.removeprefix(": ").lstrip()
+
+        def media(frame, limit=None):
+            if mm.processing_interrupted():
+                raise mm.InterruptProcessingException()
+            data = image2base64(frame, limit)
+            return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}}
+
+        if images is None:
+            plain = llama_model["chat_handler"] == "Qwen4" or LLAMA_CPP_STORAGE.chat_handler is None
+            out1 = complete(text if plain else [user_text])
+            out2 = [out1]
         else:
-            p = preset_prompts[preset_prompt].replace("#", custom_prompt.strip()).replace("@", "video" if video_input else "image")
-            user_content.append({"type": "text", "text": p})
-            
-        if images is not None:
             if not LLAMA_CPP_STORAGE.loaded_files or not LLAMA_CPP_STORAGE.loaded_files[1]:
                 raise ValueError("Image input requires mmproj. Select AUTO or the matching projector.")
-                
             if len(images) == 0:
                 raise ValueError("The image batch contains no frames.")
-            frames = images
-            if video_input:
-                indices = np.linspace(0, len(images) - 1, min(max_frames, len(images)), dtype=int)
-                frames = [images[i] for i in indices]
-                
             if inference_mode == "one by one":
-                tmp_list = []
-                image_content = {
-                    "type": "image_url",
-                    "image_url": {"url": ""}
-                }
-                user_content.append(image_content)
-                messages.append({"role": "user", "content": user_content})
-                print(f"[llama-cpp_vlm] Start processing {len(frames)} images")
-                
-                for i, image in enumerate(cqdm(frames)):
-                    if mm.processing_interrupted():
-                        raise mm.InterruptProcessingException()
-                    data = image2base64(np.clip(255.0 * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
-                    for item in user_content:
-                        if item.get("type") == "image_url":
-                            item["image_url"]["url"] = f"data:image/jpeg;base64,{data}"
-                            break
-                    output = LLAMA_CPP_STORAGE.llm.create_chat_completion(messages=messages, seed=seed, **_parameters)
-                    text = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
-                    out2.append(text)
-                    if len(frames) > 1:
-                        tmp_list.append(f"====== Image {i+1} ======")
-                    tmp_list.append(text)
-                    
-                out1 = "\n\n".join(tmp_list)
+                out2 = [complete([user_text, media(frame)]) for frame in cqdm(images)]
+                out1 = out2[0] if len(out2) == 1 else "\n\n".join(
+                    f"====== Image {i} ======\n\n{value}" for i, value in enumerate(out2, 1))
             else:
-                for image in frames:
-                    if len(frames) > 1:
-                        data = image2base64(scale_image(image, max_size))
-                    else:
-                        data = image2base64(np.clip(255.0 * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
-                    image_content = {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{data}"}
-                    }
-                    user_content.append(image_content)
-                    
-                messages.append({"role": "user", "content": user_content})
-                output = LLAMA_CPP_STORAGE.llm.create_chat_completion(messages=messages, seed=seed, **_parameters)
-                out1 = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
+                indices = (np.linspace(0, len(images) - 1, min(max_frames, len(images)), dtype=int)
+                           if video else range(len(images)))
+                out1 = complete([user_text, *(media(images[i], max_size) for i in indices)])
                 out2 = [out1]
-        else:
-            content = user_content[0]["text"] if llama_model["chat_handler"] == "Qwen4" else user_content
-            messages.append({"role": "user", "content": content})
-            output = LLAMA_CPP_STORAGE.llm.create_chat_completion(messages=messages, seed=seed, **_parameters)
-            out1 = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
-            out2 = [out1]
-            
+
         if save_states:
-            print(f"[llama-cpp_vlm] Saving state id={uid}...")
-            #LLAMA_CPP_STORAGE.states[f"{uid}"] = LLAMA_CPP_STORAGE.llm.save_state()
-            messages.append({"role": "assistant", "content": out1})
-            clear_message = self.sanitize_messages(messages)
-            LLAMA_CPP_STORAGE.messages[f"{uid}"] = clear_message
-        else:
-            if not LLAMA_CPP_STORAGE.messages.get(f"{uid}"):
-                LLAMA_CPP_STORAGE.sys_prompts.pop(f"{uid}", None)
-                
-        if force_offload:
-            LLAMA_CPP_STORAGE.clean()
-        else:
-            if LLAMA_CPP_STORAGE.current_config["chat_handler"] in ["Qwen3.5", "Qwen3.5-Thinking"]:
-                LLAMA_CPP_STORAGE.llm.n_tokens = 0
-                LLAMA_CPP_STORAGE.llm._ctx.memory_clear(True)
-                if LLAMA_CPP_STORAGE.llm.is_hybrid and LLAMA_CPP_STORAGE.llm._hybrid_cache_mgr is not None:
-                    LLAMA_CPP_STORAGE.llm._hybrid_cache_mgr.clear()
-            
-        del messages
-        gc.collect()
+            # Commit only a successful turn. A failed retry must not overwrite prior state.
+            turns = [*history, {"role": "user", "content": text}, {"role": "assistant", "content": out1}]
+            LLAMA_CPP_STORAGE.messages[key] = self.sanitize_messages(turns)
+            LLAMA_CPP_STORAGE.sys_prompts[key] = system
+            LLAMA_CPP_STORAGE.history_scope = (llama_model.copy(), LLAMA_CPP_STORAGE.loaded_files)
         return (out1, out2, uid)
+
 
 class llama_cpp_parameters:
     @classmethod
@@ -664,6 +677,10 @@ class llama_cpp_parameters:
     
 class llama_cpp_clean_states:
     @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
+
+    @classmethod
     def INPUT_TYPES(s):
         return {
             "required": {
@@ -686,6 +703,10 @@ class llama_cpp_clean_states:
         return (any,)
 
 class llama_cpp_unload_model:
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return float("nan")
+
     @classmethod
     def INPUT_TYPES(s):
         return {"required": {"any": (any_type,)}}
@@ -746,15 +767,21 @@ class json_to_bbox:
         total_images = len(flat_images_list)
         output_bboxes = []
         processed_flat_results = []
-        
+        if total_images == 1 and len(json) > 1:
+            original_structure = [1] * len(json)
+        elif total_images > 1 and len(json) != total_images:
+            raise ValueError("Expected one JSON per image. Connect output_list in one by one mode.")
+
         for i, j in enumerate(json):
             bboxes = parse_json(j)
-            
-            if label != "":
-                try:
-                    bboxes = [item for item in bboxes if item["label"] == label]
-                except Exception:
-                    bboxes = [item for item in bboxes if item.get("text_content") == label]
+            if isinstance(bboxes, dict) and "bbox_2d" in bboxes:
+                bboxes = [bboxes]
+            if not isinstance(bboxes, list) or not all(
+                    isinstance(box, dict) and isinstance(box.get("bbox_2d"), list)
+                    and len(box["bbox_2d"]) == 4 for box in bboxes):
+                raise ValueError("Expected a list of objects with bbox_2d: [x1, y1, x2, y2].")
+            if label:
+                bboxes = [box for box in bboxes if box.get("label", box.get("text_content")) == label]
 
             if total_images > 0:
                 curr_idx = i if i < total_images else (total_images - 1)
@@ -805,6 +832,24 @@ class SEG:
     def __repr__(self):
         return (f"SEG(cropped_image={self.cropped_image}, cropped_mask=shape{self.cropped_mask.shape}, confidence={self.confidence}, bbox={self.bbox}, label='{self.label}'), control_net_wrapper={self.control_net_wrapper}")
     
+def valid_regions(bboxes, width, height, dilation):
+    # Clip before growing or allocating. A malformed coordinate must never
+    # request a crop larger than the actual input image.
+    for box in bboxes:
+        if not isinstance(box, (tuple, list, np.ndarray)) or len(box) != 4:
+            continue
+        try:
+            x1, y1, x2, y2 = map(int, box)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+        if x1 >= x2 or y1 >= y2:
+            continue
+        crop = [max(0, x1 - dilation), max(0, y1 - dilation),
+                min(width, x2 + dilation), min(height, y2 + dilation)]
+        yield (x1, y1, x2, y2), crop
+
+
 class bbox_to_segs:
     @classmethod
     def INPUT_TYPES(s):
@@ -822,75 +867,22 @@ class bbox_to_segs:
     CATEGORY = "llama-cpp-vlm"
     
     def process(self, bboxes, image, dilation, feather):
-        _batch_size, height, width, _channels = image.shape
-        mask_shape = (height, width)
-        
-        seg_list = []
-        image_for_cropping = image[0] 
-        
-        for bbox in bboxes:
-            if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
-                print(f"Warning: Skipping invalid bbox item: {bbox}")
-                continue
-            
-            x1, y1, x2, y2 = map(int, bbox)
-            x1_exp = x1 - dilation
-            y1_exp = y1 - dilation
-            x2_exp = x2 + dilation
-            y2_exp = y2 + dilation
-            
-            crop_region = [x1_exp, y1_exp, x2_exp, y2_exp]
-            crop_w = x2_exp - x1_exp
-            crop_h = y2_exp - y1_exp
-            
-            if crop_h <= 0 or crop_w <= 0:
-                print(f"Warning: Skipping bbox with invalid expanded size: {crop_region}")
-                continue
-            
-            local_mask_np = np.zeros((crop_h, crop_w), dtype=np.float32)
-            local_x1 = dilation
-            local_y1 = dilation
-            local_x2 = local_x1 + (x2 - x1)
-            local_y2 = local_y1 + (y2 - y1)
-            local_mask_np[local_y1:local_y2, local_x1:local_x2] = 1.0
-            
-            if feather > 0:
-                local_mask_np = gaussian_filter(local_mask_np, sigma=feather)
-                
-            cropped_mask_np = local_mask_np
-            cropped_img_padded = torch.zeros((crop_h, crop_w, 3), dtype=image.dtype, device=image.device)
-            
-            src_x_start = max(0, x1_exp)
-            src_y_start = max(0, y1_exp)
-            src_x_end = min(width, x2_exp)
-            src_y_end = min(height, y2_exp)
-            
-            dst_x_start = src_x_start - x1_exp
-            dst_y_start = src_y_start - y1_exp
-            dst_x_end = src_x_end - x1_exp
-            dst_y_end = src_y_end - y1_exp
-            
-            if src_x_end > src_x_start and src_y_end > src_y_start:
-                source_crop = image_for_cropping[src_y_start:src_y_end, src_x_start:src_x_end, :]
-                cropped_img_padded[dst_y_start:dst_y_end, dst_x_start:dst_x_end, :] = source_crop
-                
-            cropped_image_tensor = cropped_img_padded.permute(2, 0, 1).unsqueeze(0)
-            
-            seg = SEG(
-                cropped_image=cropped_image_tensor,
-                cropped_mask=cropped_mask_np,
-                confidence=np.array([0.9], dtype=np.float32),
-                crop_region=crop_region,
-                bbox=np.array(bbox, dtype=np.float32),
-                label="bbox"
-            )
-            
-            seg_list.append(seg)
-            
-        segs = (mask_shape, seg_list)
-        
-        return (segs,)
-    
+        _, height, width, _ = image.shape
+        segs = []
+        for box, region in valid_regions(bboxes, width, height, dilation):
+            x1, y1, x2, y2 = box
+            left, top, right, bottom = region
+            mask = np.zeros((bottom - top, right - left), dtype=np.float32)
+            mask[y1-top:y2-top, x1-left:x2-left] = 1
+            if feather:
+                mask = gaussian_filter(mask, sigma=feather)
+            segs.append(SEG(
+                cropped_image=image[:1, top:bottom, left:right, :].contiguous(),
+                cropped_mask=mask, confidence=np.array([0.9], dtype=np.float32),
+                crop_region=region, bbox=np.array(box, dtype=np.float32), label="bbox"))
+        return (((height, width), segs),)
+
+
 class bbox_to_mask:
     @classmethod
     def INPUT_TYPES(s):
@@ -909,55 +901,19 @@ class bbox_to_mask:
     CATEGORY = "llama-cpp-vlm"
     
     def process(self, bboxes, image, dilation, feather):
-        masks = []
-        _batch_size, height, width, _channels = image.shape
-        mask_shape = (height, width)
-        combined_full_mask = torch.zeros(mask_shape, dtype=torch.float32, device=image.device)
-        
-        for i, bbox in enumerate(bboxes):
-            
-            if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
-                print(f"Warning: Skipping invalid bbox item: {bbox}")
-                continue
-            
-            x1, y1, x2, y2 = map(int, bbox)
-            x1_exp = x1 - dilation
-            y1_exp = y1 - dilation
-            x2_exp = x2 + dilation
-            y2_exp = y2 + dilation
-            crop_w = x2_exp - x1_exp
-            crop_h = y2_exp - y1_exp
-            
-            if crop_h <= 0 or crop_w <= 0:
-                continue
-            
-            local_mask_np = np.zeros((crop_h, crop_w), dtype=np.float32)
-            local_x1 = dilation
-            local_y1 = dilation
-            local_x2 = local_x1 + (x2 - x1)
-            local_y2 = local_y1 + (y2 - y1)
-            local_mask_np[local_y1:local_y2, local_x1:local_x2] = 1.0
-            
-            if feather > 0:
-                local_mask_np = gaussian_filter(local_mask_np, sigma=feather)
-                
-            current_full_mask_np = np.zeros(mask_shape, dtype=np.float32)
-            x1_c, y1_c = max(0, x1_exp), max(0, y1_exp)
-            x2_c, y2_c = min(width, x2_exp), min(height, y2_exp)
-            
-            if x2_c > x1_c and y2_c > y1_c:
-                current_full_mask_np[y1_c:y2_c, x1_c:x2_c] = 1.0
-                
-            if feather > 0:
-                current_full_mask_np = gaussian_filter(current_full_mask_np, sigma=feather)
-                
-            current_full_mask_tensor = torch.from_numpy(current_full_mask_np).to(image.device)
-            combined_full_mask = torch.maximum(combined_full_mask, current_full_mask_tensor)
-            
-        masks.append(combined_full_mask.unsqueeze(0))
-        return (torch.cat(masks, dim=0),)
+        _, height, width, _ = image.shape
+        mask = np.zeros((height, width), dtype=np.float32)
+        for _, (left, top, right, bottom) in valid_regions(bboxes, width, height, dilation):
+            mask[top:bottom, left:right] = 1
+        if feather:
+            mask = gaussian_filter(mask, sigma=feather)
+        return (torch.from_numpy(mask).to(image.device).unsqueeze(0),)
+
 
 class bboxes_to_bbox:
+    # Consume the full list produced by json_to_bbox, not one mapped box at a time.
+    INPUT_IS_LIST = True
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -980,9 +936,20 @@ class bboxes_to_bbox:
     CATEGORY = "llama-cpp-vlm"
     
     def process(self, bboxes, image_index, bbox_index):
-        if bbox_index != 999:
-            return ([bboxes[image_index][bbox_index]],)
-        return (bboxes[image_index],)
+        if isinstance(image_index, list):
+            image_index = image_index[0]
+        if isinstance(bbox_index, list):
+            bbox_index = bbox_index[0]
+        if not bboxes:
+            return ([],)
+        try:
+            boxes = bboxes[image_index]
+            if not boxes or bbox_index == 999:
+                return (boxes,)
+            return ([boxes[bbox_index]],)
+        except IndexError as exc:
+            raise ValueError(f"Invalid image_index={image_index} or bbox_index={bbox_index}.") from exc
+
 
 # from: https://github.com/crystian/ComfyUI-Crystools
 class parse_json_node:
@@ -1004,57 +971,38 @@ class parse_json_node:
     CATEGORY = "llama-cpp-vlm"
     
     def process(self, input, key=None, default=None):
-        if isinstance(input, str):
-            input = [input]
-            
-        result = {}
-        for i, json in enumerate(input):
-            val = ""
-            if key is not None and key != "":
-                val = get_nested_value(json.strip().removeprefix("```json").removesuffix("```"), key, default)
-            else:
-                raise ValueError("Key cannot be empty!")
-            
-            result["any"][i] = val
-            try:
-                result["string"][i] = str(val)
-            except Exception as e:
-                result["string"][i] = val
-            
-            try:
-                result["int"][i] = int(val)
-            except Exception as e:
-                result["int"][i] = val
-            
-            try:
-                result["float"][i] = float(val)
-            except Exception as e:
-                result["float"][i] = val
-            
-            try:
-                result["boolean"][i] = val.lower() == "true"
-            except Exception as e:
-                result["boolean"][i] = val
-                
-        if len(result["any"]) == 1:
-            result["any"] = result["any"][0]
-            result["string"] = result["string"][0]
-            result["int"] = result["int"][0]
-            result["float"] = result["float"][0]
-            result["boolean"] = result["boolean"][0]
-        
-        return (result["any"], result["string"], result["int"], result["float"], result["boolean"])
+        value = get_nested_value(parse_json(input), key, default)
+        text = "" if value is None else str(value)
+        try:
+            integer = int(value)
+        except (ValueError, TypeError, OverflowError):
+            integer = 0
+        try:
+            number = float(value)
+        except (ValueError, TypeError, OverflowError):
+            number = 0.0
+        boolean = (value.strip().casefold() in ("true", "1", "yes", "on")
+                   if isinstance(value, str) else bool(value))
+        return (value, text, integer, number, boolean)
+
 
 def get_nested_value(data, dotted_key, default=None):
-    keys = dotted_key.split('.')
-    for key in keys:
+    if not dotted_key:
+        return data
+    for part in dotted_key.split("."):
         if isinstance(data, str):
+            try:
                 data = json.loads(data)
-        if isinstance(data, dict) and key in data:
-            data = data[key]
+            except json.JSONDecodeError:
+                return default
+        if isinstance(data, dict) and part in data:
+            data = data[part]
+        elif isinstance(data, list) and part.isdecimal() and int(part) < len(data):
+            data = data[int(part)]
         else:
             return default
     return data
+
 
 class remove_code_block:
     @classmethod
@@ -1073,16 +1021,12 @@ class remove_code_block:
     FUNCTION = "process"
     CATEGORY = "llama-cpp-vlm"
     
-    def process(self, input, label):
+    def process(self, input, label=""):
         if isinstance(input, str):
-            input = [input]
-        
-        output = []
-        for value in input:
-            output.append(value.strip().removeprefix(f"```{label}").removesuffix("```"))
-        if len(output) == 1:
-            return (output[0],)
-        return (output,)
+            return (unpack_code(input, label),)
+        values = [unpack_code(value, label) for value in input]
+        return (values[0] if len(values) == 1 else values,)
+
 
 class PromptEnhancerPreset:
     @classmethod

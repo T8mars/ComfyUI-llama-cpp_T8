@@ -2,7 +2,9 @@
 
 [English](README.md) · [下载最新版](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/latest) · [Qwen4 模型](https://huggingface.co/t8star/Qwen4-35B-Uncensor-Comfy)
 
-在 ComfyUI 本地运行 GGUF 文本和视觉模型。**v1.4.0** 为 `Llama-cpp Model Loader` 增加 Qwen4 原生模板和同目录投影器自动选择，修复外部目录被其他插件覆盖后模型消失、工作流切换时可能沿用旧模型的问题。原来的节点 ID、七个加载参数的顺序和默认选项不变。
+在 ComfyUI 本地运行 GGUF 文本和视觉模型。**[v1.4.1](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/tag/v1.4.1)** 修复了卸载后对话丢失、替换同名权重后缓存未刷新、透明图读取、单图缩放、JSON 解析及边界框裁剪问题。
+
+v1.4.0 为 `Llama-cpp Model Loader` 增加 Qwen4 原生模板和同目录投影器自动选择，修复外部目录被其他插件覆盖后模型消失、工作流切换时可能沿用旧模型的问题。原来的节点 ID、七个加载参数的顺序和默认选项不变。
 
 ## 安装或更新
 
@@ -17,7 +19,7 @@ python -m pip install -r requirements.txt
 已有仓库可在插件目录执行 `git pull --ff-only` 后更新上面的依赖。**另需安装 llama-cpp-python**。从 [JamePeng Releases](https://github.com/JamePeng/llama-cpp-python/releases) 选择与操作系统、Python 和 CUDA 或 Metal 匹配的构建。用 `python -m pip install "实际的.whl路径"` 安装；已有兼容版本无需重装。
 
 - Qwen4 需要支持 `qwen4exp` 和原生 `mmproj_path` 的构建。本机实测 `0.4.10+cu130`；不能仅凭版本号判断兼容性。检查：`python -c "import llama_cpp as l,inspect;print(l.__version__, 'mmproj_path' in inspect.signature(l.Llama).parameters)"`。
-- 从本版开始，`requirements.txt` 只安装通用依赖，避免更新节点时覆盖已安装的推理引擎。旧版 0.3.30 安装清单保留在 `requirements-legacy.txt`，**不要用于 Qwen4 或 Gemma 4**。
+- 从 v1.4.0 开始，`requirements.txt` 只安装通用依赖，避免更新节点时覆盖已安装的推理引擎。旧版 0.3.30 安装清单保留在 `requirements-legacy.txt`，**不要用于 Qwen4 或 Gemma 4**。
 - 完整重启 ComfyUI，浏览器按 **Ctrl + F5**。本仓库是 T8 分支，请核对下载地址，不要与上游版本混装。
 
 ## Qwen4：从哪里选模型？
@@ -51,6 +53,12 @@ local_gguf:
 把示例换成真实路径。节点优先使用当前注册目录，目录被其他插件重置时会回查启动配置（含 `--extra-model-paths-config`），不会改写其他插件的目录。若同名文件冲突，请放到不同子目录。配置变更后重启 ComfyUI，无需复制权重。
 
 本节点负责模型加载与对话；如需 MiniMax H3 等专用提示词增强，请另见 [T8 Prompt Enhancer](https://github.com/T8mars/comfyui-minimax-h3-prompt-enhancer-T8)。
+
+## 对话与批处理
+
+- 多轮对话打开 `save_states`。`force_offload` 只卸载权重，同一模型和同一会话可继续使用文本历史，不保留旧图片。切换模型、投影器或系统提示词会重新开始对话。需要忘记历史时，用 **Llama-cpp Clean States** 清理 `state_uid`（`-1` 清理全部）。
+- `one by one` 逐张处理原图；`images` 合并输入；`video` 从图像批次按顺序抽取不超过 `max_frames` 帧。后两种模式的 `max_size` 也适用于单张图。
+- **Parse JSON** 支持 `rows.0.score` 这样的字段路径，空路径返回完整数据。多图检测时，使用 `one by one` 的 `output_list` 接 **JSON to BBoxes**，每张图提供一个 JSON 数组。**BBoxes to BBox** 先按 `image_index` 选图，再按 `bbox_index` 选框；`999` 取该图所有框。
 
 ## 更多资源与致谢
 
