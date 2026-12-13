@@ -96,3 +96,56 @@ class ModelPathsTests(unittest.TestCase):
                 self.paths.resolve(bad, projector=True)
         with self.assertRaises(FileNotFoundError):
             self.paths.resolve("missing.gguf")
+
+    def test_late_registry_reset_preserves_selector_and_resolver(self):
+        (self.external / "x.gguf").touch()
+        (self.external / "mmproj-x.gguf").touch()
+        (self.vision / "mmproj-y.gguf").touch()
+        self.paths.register_llm()
+        self.registry["LLM"] = ([str(self.default)], {".gguf"})
+        del self.registry["clip_vision"]
+        self.assertEqual(self.paths.choices(), (["x.gguf"], ["None", "mmproj-x.gguf", "clip_vision/mmproj-y.gguf"]))
+        self.assertEqual(Path(self.paths.resolve("x.gguf")), self.external / "x.gguf")
+        self.assertEqual(Path(self.paths.resolve("clip_vision/mmproj-y.gguf", projector=True)),
+                         self.vision / "mmproj-y.gguf")
+        self.assertEqual(self.registry["LLM"][0], [str(self.default)])
+        self.assertNotIn("clip_vision", self.registry)
+        (self.default / "x.gguf").touch()
+        self.assertEqual(Path(self.paths.resolve("x.gguf")), self.default / "x.gguf")
+
+    def test_previous_override_recovers_yaml_and_command_line_roots(self):
+        self.fp.__file__ = str(self.root / "folder_paths.py")
+        self.registry.clear()
+        (self.external / "x.gguf").touch()
+        (self.vision / "mmproj-test.gguf").touch()
+        (self.root / "extra_model_paths.yaml").write_text("a:\n  base_path: .\n  LLM: |\n    external\n")
+        cli = self.root / "cli.yaml"
+        cli.write_text("b:\n  clip_vision: vision\n")
+        args = SimpleNamespace(extra_model_paths_config=[[str(cli)]])
+        with patch.dict(sys.modules, {"comfy": SimpleNamespace(), "comfy.cli_args": SimpleNamespace(args=args)}):
+            self.paths.register_llm()
+        self.assertEqual(self.paths.choices(), (["x.gguf"], ["None", "clip_vision/mmproj-test.gguf"]))
+        self.assertEqual(Path(self.paths.resolve("x.gguf")), self.external / "x.gguf")
+
+    def test_auto_never_guesses_and_classifies_by_basename(self):
+        self.paths.register_llm()
+        folder = self.default / "with-mmproj"
+        folder.mkdir()
+        model = folder / "x.gguf"
+        model.touch()
+        self.assertIsNone(self.paths.projector_path(model, "None"))
+        with self.assertRaisesRegex(ValueError, "found 0"):
+            self.paths.projector_path(model, "AUTO")
+        (folder / "mmproj-v.gguf").touch()
+        self.assertEqual(Path(self.paths.projector_path(model, "AUTO")), folder / "mmproj-v.gguf")
+        self.assertIn(str(model.relative_to(self.default)), self.paths.choices()[0])
+        (folder / "mmproj-other.GGUF").touch()
+        with self.assertRaisesRegex(ValueError, "found 2"):
+            self.paths.projector_path(model, "AUTO")
+
+    def test_missing_registry_key_keeps_loaded_roots(self):
+        self.paths.register_llm()
+        (self.default / "q.gguf").touch()
+        del self.registry["LLM"]
+        self.assertEqual(self.paths.choices(), (["q.gguf"], ["None"]))
+        self.assertEqual(Path(self.paths.resolve("q.gguf")), self.default / "q.gguf")

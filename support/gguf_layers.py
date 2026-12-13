@@ -86,34 +86,11 @@ def get_layer_count(path):
         version = read_u32(f)
         tensor_count = read_u64(f)
         kv_count = read_u64(f)
-        meta = {}
-        
+        # Stop at the first layer count, before large token arrays. If it is
+        # missing, let the existing loader use its conservative fallback.
         for _ in range(kv_count):
             key = read_string(f)
             value = read_value(f)
-            meta[key] = value
-            
-    for k, v in meta.items():
-        if k.lower().endswith(".block_count"):
-            return v
-    
-    print(f"Failed to read metadata: {e}")
-    print(f"Try reading the entire GGUF...")
-    
-    from gguf import GGUFReader
-    reader = GGUFReader(path)
-    
-    try:
-        layer_count = reader.get_field("llama.block_count") 
-        if layer_count is None:
-            for field in reader.fields.values():
-                if field.name.endswith(".block_count"):
-                    layer_count = field.parts[field.data[0]]
-                    break
-                
-        if layer_count:
-            return int(layer_count[0] if isinstance(layer_count, list) else layer_count)
-    except Exception as e:
-        print(f"Failed to get block_count: {e}")
-        
+            if key.lower().endswith(".block_count") and isinstance(value, int) and value > 0:
+                return value
     return None

@@ -13,11 +13,15 @@ from .support.cqdm import cqdm
 from .support.gguf_layers import get_layer_count
 from .support.prompt_enhancer_preset import *
 
-from .support import model_paths
+from .support import model_paths, qwen4
 import comfy.model_management as mm
 import comfy.utils
 
-from llama_cpp import Llama
+try:
+    from llama_cpp import Llama
+except ImportError as error:
+    raise ImportError("Install a llama-cpp-python build matching ComfyUI's Python and hardware. "
+                      "See https://github.com/T8mars/ComfyUI-llama-cpp_T8#installation") from error
 from llama_cpp.llama_chat_format import (
     Llava15ChatHandler, Llava16ChatHandler, MoondreamChatHandler,
     NanoLlavaChatHandler, Llama3VisionAlphaChatHandler, MiniCPMv26ChatHandler
@@ -83,6 +87,9 @@ try:
 except:
     GraniteDoclingChatHandler = None
 
+chat_handlers.append("Qwen4")
+
+
 class AnyType(str):
     def __ne__(self, __value: object) -> bool:
         return False
@@ -91,6 +98,7 @@ class LLAMA_CPP_STORAGE:
     llm = None
     chat_handler = None
     current_config = None
+    loaded_files = None
     #states = {}
     messages = {}
     sys_prompts = {}
@@ -121,12 +129,31 @@ class LLAMA_CPP_STORAGE:
         cls.llm = None
         cls.chat_handler = None
         cls.current_config = None
+        cls.loaded_files = None
         if all:
             cls.clean_state()
         
         gc.collect()
         mm.soft_empty_cache()
     
+    @classmethod
+    def selected_files(cls, config):
+        """A saved selector can resolve to new files when registered roots change."""
+        model = model_paths.resolve(config["model"])
+        projector = model_paths.projector_path(model, config["mmproj"])
+        def signature(path):
+            if path is None:
+                return None
+            stat = os.stat(path)
+            return path, stat.st_size, stat.st_mtime_ns
+        return signature(model), signature(projector)
+
+    @classmethod
+    def ensure_model(cls, config):
+        if (cls.llm is None or cls.current_config != config
+                or cls.loaded_files != cls.selected_files(config)):
+            cls.load_model(config)
+
     @classmethod
     def load_model(cls, config):
         def get_chat_handler(chat_handler):
@@ -168,8 +195,12 @@ class LLAMA_CPP_STORAGE:
                 case _:
                     raise ValueError(f'Unknow model type: "{chat_handler}"')
         
+        files = cls.selected_files(config)
+        model_path = files[0][0]
+        mmproj_path = files[1][0] if files[1] else None
+        if mmproj_path and config["chat_handler"] == "None":
+            raise ValueError("Select a chat_handler for vision (Qwen4 for qwen4exp), or set mmproj to None.")
         cls.clean(all=True)
-        cls.current_config = config.copy()
         model = config["model"]
         mmproj = config["mmproj"]
         chat_handler = config["chat_handler"]
@@ -179,18 +210,28 @@ class LLAMA_CPP_STORAGE:
         image_min_tokens = config["image_min_tokens"]
         n_gpu_layers = -1
         
-        model_path = model_paths.resolve(model)
-        handler = get_chat_handler(chat_handler)
-        
-        if vram_limit != -1:
+        native = chat_handler == "Qwen4"
+        cpu_only = native and vram_limit == 0
+        handler = None if native else get_chat_handler(chat_handler)
+
+        if vram_limit != -1 and not cpu_only:
             gguf_layers = get_layer_count(model_path) or 32
             gguf_size = os.path.getsize(model_path)  * 1.55 / (1024 ** 3)
             gguf_layer_size = gguf_size / gguf_layers
         
-        if mmproj and mmproj != "None":
-            mmproj_path = model_paths.resolve(mmproj, projector=True)
-            if chat_handler == "None":
-                raise ValueError('"chat_handler" cannot be None!')
+        if native:
+            if cpu_only:
+                n_gpu_layers = 0
+            elif vram_limit > 0:
+                reserved = os.path.getsize(mmproj_path) * 1.55 / (1024 ** 3) if mmproj_path else 0
+                n_gpu_layers = max(0, int((vram_limit - reserved) / gguf_layer_size))
+            cls.llm = qwen4.load(Llama, model_path, mmproj_path, config, n_gpu_layers)
+            cls.chat_handler = cls.llm.chat_handler
+            cls.loaded_files = files
+            cls.current_config = config.copy()
+            return
+
+        if mmproj_path:
             
             if vram_limit != -1:
                 mmproj_size = os.path.getsize(mmproj_path)  * 1.55 / (1024 ** 3)
@@ -230,6 +271,8 @@ class LLAMA_CPP_STORAGE:
         print(f"[llama-cpp_vlm] Loading model: {model}")
         print(f"[llama-cpp_vlm] n_gpu_layers = {n_gpu_layers}")
         cls.llm = Llama(model_path, chat_handler=cls.chat_handler, n_gpu_layers=n_gpu_layers, n_ctx=n_ctx, verbose=False)
+        cls.loaded_files = files
+        cls.current_config = config.copy()
 
 any_type = AnyType("*")
 
@@ -338,8 +381,13 @@ class llama_cpp_model_loader:
             
         return {"required": {
             "model": (model_list,),
-            "mmproj": (mmproj_list, {"default": "None"}),
-            "chat_handler": (chat_handlers, {"default": "None"}),
+            "mmproj": (mmproj_list + ["AUTO"], {
+                "default": "None",
+                "tooltip": "None: text only. AUTO: exactly one mmproj GGUF beside the model. Otherwise select manually."
+            }),
+            "chat_handler": (chat_handlers, {
+                "default": "None", "tooltip": "Qwen4: native qwen4exp GGUF template for text and images."
+            }),
             "n_ctx": ("INT", {
                 "default": 8192,
                 "min": 1024, "max": 327680, "step": 128,
@@ -348,7 +396,7 @@ class llama_cpp_model_loader:
             "vram_limit": ("INT", {
                 "default": -1,
                 "min": -1, "max": 1024, "step": 1,
-                "tooltip": "VRAM usage limit in GB (-1 = no limit)\nReference range; actual usage may slightly exceed."
+                "tooltip": "VRAM usage limit in GB (-1 = no limit; Qwen4: 0 = CPU)\nReference range; actual usage may slightly exceed."
             }),
             "image_min_tokens": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32}),
             "image_max_tokens": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32}),
@@ -388,9 +436,7 @@ class llama_cpp_model_loader:
             "image_min_tokens": image_min_tokens,
             "image_max_tokens": image_max_tokens
         }
-        if not LLAMA_CPP_STORAGE.llm or LLAMA_CPP_STORAGE.current_config != custom_config:
-            print("[llama-cpp_vlm] Loading model...")
-            LLAMA_CPP_STORAGE.load_model(custom_config)
+        LLAMA_CPP_STORAGE.ensure_model(custom_config)
         return (custom_config,)
 
 class llama_cpp_instruct_adv:
@@ -458,9 +504,8 @@ class llama_cpp_instruct_adv:
         return clean_messages
     
     def process(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode, max_frames, max_size, seed, force_offload, save_states, unique_id, parameters=None, images=None, queue_handler=None):
-        if not LLAMA_CPP_STORAGE.llm:
-            LLAMA_CPP_STORAGE.load_model(llama_model)
-            #raise RuntimeError("The model has been unloaded or failed to load!")
+        # ComfyUI can return a cached Loader output while a different model is resident.
+        LLAMA_CPP_STORAGE.ensure_model(llama_model)
         
         if parameters is None:
             parameters = {
@@ -478,33 +523,22 @@ class llama_cpp_instruct_adv:
                 "mirostat_tau": 5.0
             }
         
-        if _MTMD:
-            parameters.pop("presence_penalty", None)
-            
-        _uid = parameters.get("state_uid", None)
         _parameters = parameters.copy()
-        _parameters.pop("state_uid", None)
+        if _MTMD:
+            _parameters.pop("presence_penalty", None)
+        _uid = _parameters.pop("state_uid", None)
         uid = unique_id.rpartition('.')[-1] if _uid in (None, -1) else _uid
         
         last_sys_prompt = LLAMA_CPP_STORAGE.sys_prompts.get(f"{uid}", None)
         video_input = inference_mode == "video"
         system_prompts = "请将输入的图片序列当做视频而不是静态帧序列, " + system_prompt if video_input else system_prompt
         if last_sys_prompt != system_prompts:
-            messages = []
-            LLAMA_CPP_STORAGE.clean_state()
-            LLAMA_CPP_STORAGE.sys_prompts[f"{uid}"] = system_prompts
-            if system_prompts.strip():
-                messages.append({"role": "system", "content": system_prompts})
-        else:
-            if save_states:
-                try:
-                    print(f"[llama-cpp_vlm] Loading state and history id={uid}...")
-                    #LLAMA_CPP_STORAGE.llm.load_state(LLAMA_CPP_STORAGE.states[f"{uid}"])
-                    messages = LLAMA_CPP_STORAGE.messages.get(f"{uid}", [])
-                except Exception as e:
-                    messages = []
-            else:
-                messages = []
+            LLAMA_CPP_STORAGE.clean_state(uid)
+        messages = list(LLAMA_CPP_STORAGE.messages.get(str(uid), [])) if save_states else []
+        if not messages and system_prompts.strip():
+            messages.append({"role": "system", "content": system_prompts})
+        if save_states:
+            LLAMA_CPP_STORAGE.sys_prompts[str(uid)] = system_prompts
         out1 = ""
         out2 = []
         user_content = []
@@ -515,12 +549,14 @@ class llama_cpp_instruct_adv:
             user_content.append({"type": "text", "text": p})
             
         if images is not None:
-            if not hasattr(LLAMA_CPP_STORAGE.chat_handler, "clip_model_path") or LLAMA_CPP_STORAGE.chat_handler.clip_model_path is None:
-                 raise ValueError("Image input detected, but the loaded model is not configured with a mmproj module.")
+            if not LLAMA_CPP_STORAGE.loaded_files or not LLAMA_CPP_STORAGE.loaded_files[1]:
+                raise ValueError("Image input requires mmproj. Select AUTO or the matching projector.")
                 
+            if len(images) == 0:
+                raise ValueError("The image batch contains no frames.")
             frames = images
             if video_input:
-                indices = np.linspace(0, len(images) - 1, max_frames, dtype=int)
+                indices = np.linspace(0, len(images) - 1, min(max_frames, len(images)), dtype=int)
                 frames = [images[i] for i in indices]
                 
             if inference_mode == "one by one":
@@ -566,7 +602,8 @@ class llama_cpp_instruct_adv:
                 out1 = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
                 out2 = [out1]
         else:
-            messages.append({"role": "user", "content": user_content})
+            content = user_content[0]["text"] if llama_model["chat_handler"] == "Qwen4" else user_content
+            messages.append({"role": "user", "content": content})
             output = LLAMA_CPP_STORAGE.llm.create_chat_completion(messages=messages, seed=seed, **_parameters)
             out1 = output['choices'][0]['message']['content'].removeprefix(": ").lstrip()
             out2 = [out1]
