@@ -13,7 +13,7 @@ from .support.cqdm import cqdm
 from .support.gguf_layers import get_layer_count
 from .support.prompt_enhancer_preset import *
 
-import folder_paths
+from .support import model_paths
 import comfy.model_management as mm
 import comfy.utils
 
@@ -179,7 +179,7 @@ class LLAMA_CPP_STORAGE:
         image_min_tokens = config["image_min_tokens"]
         n_gpu_layers = -1
         
-        model_path = os.path.join(folder_paths.models_dir, 'LLM', model)
+        model_path = model_paths.resolve(model)
         handler = get_chat_handler(chat_handler)
         
         if vram_limit != -1:
@@ -188,7 +188,7 @@ class LLAMA_CPP_STORAGE:
             gguf_layer_size = gguf_size / gguf_layers
         
         if mmproj and mmproj != "None":
-            mmproj_path = os.path.join(folder_paths.models_dir, 'LLM', mmproj)
+            mmproj_path = model_paths.resolve(mmproj, projector=True)
             if chat_handler == "None":
                 raise ValueError('"chat_handler" cannot be None!')
             
@@ -242,8 +242,7 @@ if not hasattr(mm, "unload_all_models_backup"):
     mm.unload_all_models = patched_unload_all_models
     print("[llama-cpp_vlm] Model cleanup hook applied!")
 
-llm_extensions = ['.ckpt', '.pt', '.bin', '.pth', '.safetensors', '.gguf']
-folder_paths.folder_names_and_paths["LLM"] = ([os.path.join(folder_paths.models_dir, "LLM")], llm_extensions)
+model_paths.register_llm()
 preset_prompts = {
     "Empty - Nothing": "",
     "Normal - Describe": "Describe this @.",
@@ -335,9 +334,7 @@ def draw_bbox(image, json, mode):
 class llama_cpp_model_loader:
     @classmethod
     def INPUT_TYPES(s):
-        all_llms = folder_paths.get_filename_list("LLM")
-        model_list = [f for f in all_llms if "mmproj" not in f.lower()]
-        mmproj_list = ["None"]+[f for f in all_llms if "mmproj" in f.lower()]
+        model_list, mmproj_list = model_paths.choices()
             
         return {"required": {
             "model": (model_list,),
