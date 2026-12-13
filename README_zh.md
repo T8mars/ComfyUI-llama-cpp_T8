@@ -2,7 +2,7 @@
 
 [English](README.md) · [下载最新版](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/latest) · [Qwen4 模型](https://huggingface.co/t8star/Qwen4-35B-Uncensor-Comfy)
 
-在 ComfyUI 本地运行 GGUF 文本和视觉模型。**[v1.4.1](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/tag/v1.4.1)** 修复了卸载后对话丢失、替换同名权重后缓存未刷新、透明图读取、单图缩放、JSON 解析及边界框裁剪问题。
+在 ComfyUI 本地运行 GGUF 文本和视觉模型。**[v1.5.0](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/tag/v1.5.0)** **BBoxes to SEGS** 和 **BBoxes to MASK** 现在可以直接接原图批次，某帧没有目标也不会导致后续帧错位。不同工作流 ID 的对话历史互相隔离，模型列表会过滤已失效的文件。
 
 v1.4.0 为 `Llama-cpp Model Loader` 增加 Qwen4 原生模板和同目录投影器自动选择，修复外部目录被其他插件覆盖后模型消失、工作流切换时可能沿用旧模型的问题。原来的节点 ID、七个加载参数的顺序和默认选项不变。
 
@@ -56,7 +56,11 @@ local_gguf:
 
 ## 对话与批处理
 
-- 多轮对话打开 `save_states`。`force_offload` 只卸载权重，同一模型和同一会话可继续使用文本历史，不保留旧图片。切换模型、投影器或系统提示词会重新开始对话。需要忘记历史时，用 **Llama-cpp Clean States** 清理 `state_uid`（`-1` 清理全部）。
+- 对话按 ComfyUI 工作流 ID 和 `state_uid` 区分。不同工作流即使节点编号相同也不会共用历史；同一工作流内可手动填写相同的 `state_uid` 接续对话。清理节点的 `-1` 只清理当前工作流。未提供 `extra_pnginfo.workflow.id` 的客户端仍共用旧的编号空间，请使用不同的会话编号。
+- 选择 `Creative - Refine & Expand Prompt` 时，将要扩写的原文填在 `custom_prompt`，节点会同时发送扩写要求与原文。普通预设仍允许自定义文字覆盖。
+- `JSON to BBoxes` 每帧输出一组框和一张 RGB 预览。每帧都需要一条 JSON 数组，没有目标时用 `[]` 占位。同尺寸预览可用列表转批次节点合并。
+- 将 `bboxes` 接入 **BBoxes to SEGS** 或 **BBoxes to MASK**，`image` 直接接**原图批次**或按帧排列的原图列表。需要无框裁剪时不要接已画框的预览。单组框可复用于全部帧，单张图可对应多组框；两侧都多于一项时数量必须一致。空框组输出空 SEGS 或全零遮罩，不会让后面的帧错位。
+- 多轮对话打开 `save_states`。`force_offload` 只卸载权重，同一模型和同一会话可继续使用文本历史，不保留旧图片。切换模型、投影器或系统提示词会重新开始对话。需要忘记历史时，用 **Llama-cpp Clean States** 清理 `state_uid`（`-1` 清理当前工作流）。
 - `one by one` 逐张处理原图；`images` 合并输入；`video` 从图像批次按顺序抽取不超过 `max_frames` 帧。后两种模式的 `max_size` 也适用于单张图。
 - **Parse JSON** 支持 `rows.0.score` 这样的字段路径，空路径返回完整数据。多图检测时，使用 `one by one` 的 `output_list` 接 **JSON to BBoxes**，每张图提供一个 JSON 数组。**BBoxes to BBox** 先按 `image_index` 选图，再按 `bbox_index` 选框；`999` 取该图所有框。
 

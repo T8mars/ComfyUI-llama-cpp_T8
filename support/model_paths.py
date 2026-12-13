@@ -68,22 +68,48 @@ def _is_projector(name):
     return "mmproj" in PureWindowsPath(name).name.casefold()
 
 
-def _gguf_files(root):
+def _gguf_files(root, *, include_legacy=False):
     for directory, _, files in os.walk(root):
         for name in files:
-            if name.casefold().endswith(".gguf"):
+            if name.casefold().endswith(".gguf") or (
+                    include_legacy and Path(name).suffix.casefold() in LLM_EXTENSIONS):
                 path = Path(directory) / name
                 if path.is_file():
                     yield str(path.relative_to(root))
 
 
+def _is_loadable(name):
+    # Filename caches may still refer to a removed mount or deleted file.
+    try:
+        path = _find("LLM", name)
+        if not path:
+            return False
+        if name.casefold().endswith(".gguf"):
+            return True
+        if Path(name).suffix.casefold() in LLM_EXTENSIONS:
+            with open(path, "rb") as stream:
+                return stream.read(4) == b"GGUF"
+    except OSError:
+        pass
+    return False
+
+
 def choices():
     registry = folder_paths.folder_names_and_paths
-    files = set(folder_paths.get_filename_list("LLM")) if "LLM" in registry else set()
-    covered = _registered("LLM") if "LLM" in registry and ".gguf" in registry["LLM"][1] else []
+    files, covered = set(), []
+    if "LLM" in registry:
+        try:
+            files.update(folder_paths.get_filename_list("LLM"))
+            if LLM_EXTENSIONS.issubset(registry["LLM"][1]):
+                covered = _registered("LLM")
+        except OSError:
+            # A cached directory may disappear between refreshes.
+            # Fall back to reachable roots without resetting the shared cache.
+            files.clear()
     for root in _roots("LLM"):
         if root not in covered:
-            files.update(_gguf_files(root))
+            files.update(_gguf_files(root, include_legacy=True))
+    files = {f for f in files if _is_loadable(f)}
     models = sorted(f for f in files if not _is_projector(f))
     projectors = sorted(f for f in files if _is_projector(f))
     vision = {VISION_PREFIX + Path(f).as_posix() for root in _roots("clip_vision")
@@ -97,7 +123,8 @@ def _find(key, name):
         live = folder_paths.get_full_path(key, name)
         if live:
             return live
-    if name.casefold().endswith(".gguf"):
+    if name.casefold().endswith(".gguf") or (
+            key == "LLM" and Path(name).suffix.casefold() in LLM_EXTENSIONS):
         for root in _roots(key):
             path = Path(root) / name
             if path.is_file():
@@ -106,8 +133,11 @@ def _find(key, name):
 
 
 def resolve(selection, *, projector=False):
+    if not isinstance(selection, str) or not selection.strip():
+        raise ValueError("Select a GGUF model or a matching projector from the registered folders.")
     name = selection.replace("\\", "/")
-    if not name or PureWindowsPath(name).anchor or ".." in name.split("/") or ":" in name:
+    if (PureWindowsPath(name).anchor or ":" in name or "\x00" in name
+            or any(part in ("", ".", "..") for part in name.split("/"))):
         raise ValueError("Expected a relative model path inside a registered folder.")
     path = _find("LLM", name)
     if (path is None and projector and name.startswith(VISION_PREFIX)

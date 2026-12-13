@@ -2,7 +2,7 @@
 
 [中文安装与使用说明](README_zh.md) · [Latest release](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/latest) · [Qwen4 weights](https://huggingface.co/t8star/Qwen4-35B-Uncensor-Comfy)
 
-Run local GGUF language and vision models in ComfyUI. **[v1.4.1](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/tag/v1.4.1)** fixes lost chat history after offload, stale caches after replacing weights, RGBA input, single-image resizing, JSON parsing and bounding box crops.
+Run local GGUF language and vision models in ComfyUI. **[v1.5.0](https://github.com/T8mars/ComfyUI-llama-cpp_T8/releases/tag/v1.5.0)** Connect the original IMAGE batch directly to **BBoxes to SEGS** or **BBoxes to MASK**. Empty detections keep their frame positions. Saved chats are now isolated by workflow ID, and the model picker filters stale files.
 
 v1.4.0 adds a native Qwen4 option and same-folder projector selection. It fixes lost external folders and stale models when switching between cached workflows. Node IDs, the seven loader inputs and their defaults remain unchanged.
 
@@ -62,7 +62,11 @@ For specialized MiniMax H3 prompt enhancement, see the separate [T8 Prompt Enhan
 
 ## Conversation and batch settings
 
-- Turn on `save_states` to continue a conversation. `force_offload` releases the weights without discarding text history for the same model and session. Old images are not replayed. Switching models, projectors or system instructions starts a new conversation. Use **Llama-cpp Clean States** to clear a `state_uid` (`-1` for all).
+- History is keyed by the ComfyUI workflow ID and `state_uid`. Equal node IDs in different workflows do not share turns. Set an explicit `state_uid` to continue a conversation within one workflow. Clean States with `-1` clears only that workflow. Clients without `extra_pnginfo.workflow.id` share the legacy ID space; use distinct session IDs.
+- With `Creative - Refine & Expand Prompt`, enter the source text in `custom_prompt`. Both the refinement instruction and the original text are sent. Ordinary presets still allow custom text to override them.
+- `JSON to BBoxes` returns one BBOX group and one RGB preview per input frame, including frames with no detections. Supply one JSON array per frame (`[]` for no detections). Use a list-to-batch node to combine previews of equal size.
+- Connect `bboxes` to **BBoxes to SEGS** or **BBoxes to MASK** and wire the **original IMAGE batch** directly to `image`. Both nodes accept batches and image lists in frame order. Do not use the annotated preview for clean crops. One BBOX group applies to all frames; one frame can receive multiple groups. Otherwise counts must match. An empty group produces empty SEGS or a zero mask on that frame.
+- Turn on `save_states` to continue a conversation. `force_offload` releases the weights without discarding text history for the same model and session. Old images are not replayed. Switching models, projectors or system instructions starts a new conversation. Use **Llama-cpp Clean States** to clear a `state_uid` (`-1` for this workflow).
 - `one by one` handles original images separately. `images` reads them together. `video` samples at most `max_frames` in order. The latter two apply `max_size` even to a single frame.
 - **Parse JSON** accepts field paths like `rows.0.score`. Leave the path empty for the whole document. For detection, connect `output_list` in `one by one` mode to **JSON to BBoxes**, one JSON array per image. In **BBoxes to BBox**, `image_index` selects an image and `bbox_index` a box (`999` selects all boxes on that image).
 

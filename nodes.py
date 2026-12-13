@@ -3,9 +3,10 @@ import io
 import gc
 import json
 import base64
-import random
+from importlib import import_module
 import zlib
 import hashlib
+import math
 import inspect
 import torch
 
@@ -25,77 +26,65 @@ try:
 except ImportError as error:
     raise ImportError("Install a llama-cpp-python build matching ComfyUI's Python and hardware. "
                       "See https://github.com/T8mars/ComfyUI-llama-cpp_T8#installation") from error
-from llama_cpp.llama_chat_format import (
-    Llava15ChatHandler, Llava16ChatHandler, MoondreamChatHandler,
-    NanoLlavaChatHandler, Llama3VisionAlphaChatHandler, MiniCPMv26ChatHandler
-)
 
-try:
-    from llama_cpp.llama_chat_format import MTMDChatHandler
-    _MTMD = True
-except:
-    _MTMD = False
+# Python wheels ship different subsets of vision handlers. A missing optional
+# handler must not prevent importing unrelated models or the utility nodes.
+_format = import_module("llama_cpp.llama_chat_format")
+MTMDChatHandler = getattr(_format, "MTMDChatHandler", None)
+_MTMD = MTMDChatHandler is not None
+Llava15ChatHandler = getattr(_format, "Llava15ChatHandler", None)
+Llava16ChatHandler = getattr(_format, "Llava16ChatHandler", None)
+MoondreamChatHandler = getattr(_format, "MoondreamChatHandler", None)
+NanoLlavaChatHandler = getattr(_format, "NanoLlavaChatHandler", None)
+Llama3VisionAlphaChatHandler = getattr(_format, "Llama3VisionAlphaChatHandler", None)
+MiniCPMv26ChatHandler = getattr(_format, "MiniCPMv26ChatHandler", None)
+MiniCPMv45ChatHandler = getattr(_format, "MiniCPMv45ChatHandler", None)
+Gemma3ChatHandler = getattr(_format, "Gemma3ChatHandler", None)
+Gemma4ChatHandler = getattr(_format, "Gemma4ChatHandler", MTMDChatHandler)
+Qwen25VLChatHandler = getattr(_format, "Qwen25VLChatHandler", None)
+Qwen3VLChatHandler = getattr(_format, "Qwen3VLChatHandler", None)
+Qwen35ChatHandler = getattr(_format, "Qwen35ChatHandler", None)
+GLM46VChatHandler = getattr(_format, "GLM46VChatHandler", None)
+GLM41VChatHandler = getattr(_format, "GLM41VChatHandler", None)
+LFM2VLChatHandler = getattr(_format, "LFM2VLChatHandler", None)
+GraniteDoclingChatHandler = getattr(_format, "GraniteDoclingChatHandler", None)
 
-chat_handlers = ["None", "LLaVA-1.5", "LLaVA-1.6", "Moondream2", "nanoLLaVA", "llama3-Vision-Alpha", "MiniCPM-v2.6", "MiniCPM-v4.5", "MiniCPM-v4.5-Thinking"]
+# Keep the published selector order. Both discovery and loading use this map.
+_HANDLERS = {
+    "LLaVA-1.5": Llava15ChatHandler,
+    "LLaVA-1.6": Llava16ChatHandler,
+    "Moondream2": MoondreamChatHandler,
+    "nanoLLaVA": NanoLlavaChatHandler,
+    "llama3-Vision-Alpha": Llama3VisionAlphaChatHandler,
+    "MiniCPM-v2.6": MiniCPMv26ChatHandler,
+    "MiniCPM-v4.5": MiniCPMv45ChatHandler,
+    "MiniCPM-v4.5-Thinking": MiniCPMv45ChatHandler,
+    "Gemma3": Gemma3ChatHandler,
+    "Gemma4": Gemma4ChatHandler,
+    "Qwen2.5-VL": Qwen25VLChatHandler,
+    "Qwen3-VL": Qwen3VLChatHandler,
+    "Qwen3-VL-Thinking": Qwen3VLChatHandler,
+    "Qwen3.5": Qwen35ChatHandler,
+    "Qwen3.5-Thinking": Qwen35ChatHandler,
+    "GLM-4.6V": GLM46VChatHandler,
+    "GLM-4.6V-Thinking": GLM46VChatHandler,
+    "GLM-4.1V-Thinking": GLM41VChatHandler,
+    "LFM2-VL": LFM2VLChatHandler,
+    "Granite-Docling": GraniteDoclingChatHandler,
+}
+chat_handlers = ["None", *(name for name, cls in _HANDLERS.items() if cls is not None), "Qwen4"]
 
-try:
-    from llama_cpp.llama_chat_format import MiniCPMv45ChatHandler
-except ImportError:
-    MiniCPMv45ChatHandler = None
 
-try:
-    from llama_cpp.llama_chat_format import Gemma3ChatHandler
-    chat_handlers += ["Gemma3"]
-except:
-    Gemma3ChatHandler = None
+def _workflow_id(extra_pnginfo):
+    # Keep only the stable graph ID, never the potentially large workflow.
+    workflow = extra_pnginfo.get("workflow") if isinstance(extra_pnginfo, dict) else None
+    value = workflow.get("id") if isinstance(workflow, dict) else None
+    return (value.strip() or None) if isinstance(value, str) else None
 
-try:
-    from llama_cpp.llama_chat_format import Gemma4ChatHandler
-    chat_handlers += ["Gemma4"]
-except:
-    try:
-        # Fallback: use MTMDChatHandler for Gemma4 if no dedicated handler
-        if _MTMD:
-            Gemma4ChatHandler = MTMDChatHandler
-            chat_handlers += ["Gemma4"]
-        else:
-            Gemma4ChatHandler = None
-    except:
-        Gemma4ChatHandler = None
 
-try:
-    from llama_cpp.llama_chat_format import Qwen25VLChatHandler
-    chat_handlers += ["Qwen2.5-VL"]
-except:
-    Qwen25VLChatHandler = None
-
-try:
-    from llama_cpp.llama_chat_format import Qwen3VLChatHandler
-    chat_handlers += ["Qwen3-VL", "Qwen3-VL-Thinking"]
-except:
-    Qwen3VLChatHandler = None
-    
-try:
-    from llama_cpp.llama_chat_format import Qwen35ChatHandler
-    chat_handlers += ["Qwen3.5", "Qwen3.5-Thinking"]
-except:
-    Qwen35ChatHandler = None
-    
-try:
-    from llama_cpp.llama_chat_format import (GLM46VChatHandler, LFM2VLChatHandler, GLM41VChatHandler)
-    chat_handlers += ["GLM-4.6V", "GLM-4.6V-Thinking", "GLM-4.1V-Thinking", "LFM2-VL"]
-except:
-    GLM46VChatHandler = None
-    LFM2VLChatHandler = None
-    GLM41VChatHandler = None
-    
-try:
-    from llama_cpp.llama_chat_format import GraniteDoclingChatHandler
-    chat_handlers += ["Granite-Docling"]
-except:
-    GraniteDoclingChatHandler = None
-
-chat_handlers.append("Qwen4")
+def _history_key(uid, workflow):
+    # Clients without graph metadata retain the original numeric-string keys.
+    return (workflow, str(uid)) if workflow is not None else str(uid)
 
 
 class AnyType(str):
@@ -107,23 +96,23 @@ class LLAMA_CPP_STORAGE:
     chat_handler = None
     current_config = None
     loaded_files = None
-    #states = {}
     messages = {}
     sys_prompts = {}
     history_scope = None
 
     @classmethod
-    def clean_state(cls, id=-1):
-        if id == -1:
-            #cls.states.clear()
-            cls.messages.clear()
-            cls.sys_prompts.clear()
-            cls.history_scope = None
+    def clean_state(cls, id=-1, workflow=None):
+        if id != -1:
+            keys = [_history_key(id, workflow)]
         else:
-            #cls.states.pop(f"{id}", None)
-            cls.messages.pop(f"{id}", None)
-            cls.sys_prompts.pop(f"{id}", None)
-        
+            keys = [key for key in cls.messages.keys() | cls.sys_prompts.keys()
+                    if (key[0] if isinstance(key, tuple) else None) == workflow]
+        for key in keys:
+            cls.messages.pop(key, None)
+            cls.sys_prompts.pop(key, None)
+        if not cls.messages:
+            cls.history_scope = None
+
     @classmethod
     def clean(cls, all=False):
         try:
@@ -144,7 +133,10 @@ class LLAMA_CPP_STORAGE:
         cls.current_config = None
         cls.loaded_files = None
         if all:
-            cls.clean_state()
+            # Switching model files or unloading all models is global.
+            cls.messages.clear()
+            cls.sys_prompts.clear()
+            cls.history_scope = None
         
         gc.collect()
         mm.soft_empty_cache()
@@ -158,7 +150,7 @@ class LLAMA_CPP_STORAGE:
             if path is None:
                 return None
             stat = os.stat(path)
-            return path, stat.st_size, stat.st_mtime_ns
+            return (path, stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino, stat.st_ctime_ns)
         return signature(model), signature(projector)
 
     @classmethod
@@ -169,45 +161,6 @@ class LLAMA_CPP_STORAGE:
 
     @classmethod
     def load_model(cls, config):
-        def get_chat_handler(chat_handler):
-            match chat_handler:
-                case "Qwen3.5"|"Qwen3.5-Thinking":
-                    return Qwen35ChatHandler
-                case "Qwen3-VL"|"Qwen3-VL-Thinking":
-                    return Qwen3VLChatHandler
-                case "Qwen2.5-VL":
-                    return Qwen25VLChatHandler
-                case "LLaVA-1.5":
-                    return Llava15ChatHandler
-                case "LLaVA-1.6":
-                    return Llava16ChatHandler
-                case "Moondream2":
-                    return MoondreamChatHandler
-                case "nanoLLaVA":
-                    return NanoLlavaChatHandler
-                case "llama3-Vision-Alpha":
-                    return Llama3VisionAlphaChatHandler
-                case "MiniCPM-v2.6":
-                    return MiniCPMv26ChatHandler
-                case "MiniCPM-v4.5"|"MiniCPM-v4.5-Thinking":
-                    return MiniCPMv45ChatHandler
-                case "Gemma3":
-                    return Gemma3ChatHandler
-                case "Gemma4":
-                    return Gemma4ChatHandler
-                case "GLM-4.6V"|"GLM-4.6V-Thinking":
-                    return GLM46VChatHandler
-                case "GLM-4.1V-Thinking":
-                    return GLM41VChatHandler
-                case "LFM2-VL":
-                    return LFM2VLChatHandler
-                case "Granite-Docling":
-                    return GraniteDoclingChatHandler
-                case "None":
-                    return None
-                case _:
-                    raise ValueError(f'Unknow model type: "{chat_handler}"')
-        
         if (config["mmproj"] not in ("None", None, "")
                 and 0 < config["image_max_tokens"] < config["image_min_tokens"]):
             raise ValueError("image_min_tokens cannot exceed image_max_tokens (0 = automatic).")
@@ -227,17 +180,17 @@ class LLAMA_CPP_STORAGE:
         
         native = chat_handler == "Qwen4"
         cpu_only = native and vram_limit == 0
-        handler = None if native else get_chat_handler(chat_handler)
+        handler = _HANDLERS.get(chat_handler)
         if not native and chat_handler != "None" and handler is None:
             raise ValueError(f"Installed llama-cpp-python does not support {chat_handler}.")
         # Unloading weights should not erase a saved chat. Never carry it over
         # to different weights, a replaced projector, or a different template.
-        cls.clean(all=cls.history_scope != (config, files))
-
         if vram_limit != -1 and not cpu_only:
+            # Finish metadata checks before evicting an active conversation.
             gguf_layers = get_layer_count(model_path) or 32
-            gguf_size = os.path.getsize(model_path)  * 1.55 / (1024 ** 3)
+            gguf_size = files[0][1] * 1.55 / (1024 ** 3)
             gguf_layer_size = gguf_size / gguf_layers
+        cls.clean(all=cls.history_scope != (config, files))
         
         if native:
             if cpu_only:
@@ -340,21 +293,43 @@ def image2base64(image, max_size=None):
 
 
 def unpack_code(value, label=""):
-    text = value.strip()
+    text = value.strip().lstrip("\ufeff").strip()
     if not (text.startswith("```") and text.endswith("```") and len(text) >= 6):
         return text
     body = text[3:-3]
-    tag, sep, content = body.partition("\n")
+    # Only unwrap a single block, never join two model replies.
+    if any(line.strip() == "```" for line in body.splitlines()):
+        return text
+    header, sep, content = body.partition("\n")
+    tag = header.strip()
+    # Some templates put JSON on the same line as the opening fence.
+    if tag.startswith(("{", "[")):
+        return body.strip()
+    if tag[:4].casefold() == "json" and len(tag) > 4 and tag[4] in " \t[{":
+        if label and label.casefold() != "json":
+            return text
+        return body.lstrip()[4:].strip()
     if not sep:
         return body.strip()
-    if label and tag.strip() and tag.strip().casefold() != label.casefold():
+    if label and tag and tag.casefold() != label.casefold():
         return text
     return content.strip()
 
 
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number: {text}")
+    return value
+
+
+def _decode_json(text):
+    return json.loads(text, parse_float=_finite_float, parse_constant=_finite_float)
+
+
 def parse_json(json_str):
     try:
-        return json.loads(unpack_code(json_str, "json"))
+        return _decode_json(unpack_code(json_str, "json").lstrip("\ufeff"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"Unable to load JSON data: {exc}") from exc
 
@@ -389,10 +364,17 @@ def draw_bbox(image, json, mode):
             y0 = y0 / size * img.height
             x1 = x1 / size * img.width
             y1 = y1 / size * img.height
+        if not (0 <= x0 < x1 <= img.width and 0 <= y0 < y1 <= img.height):
+            x0, y0 = max(0, x0), max(0, y0)
+            x1, y1 = min(img.width, x1), min(img.height, y1)
+            if x0 >= x1 or y0 >= y1:
+                continue
         bbox = (x0, y0, x1, y1)
-        
+
         if label not in label_colors:
-            label_colors[label] = tuple(random.randint(80, 180) for _ in range(3))
+            # Stable overlays without advancing another node's random stream.
+            digest = hashlib.sha256(label.encode("utf-8")).digest()
+            label_colors[label] = tuple(80 + byte % 101 for byte in digest[:3])
         color = label_colors[label]
         draw.rectangle(bbox, outline=color, width=4)
         text_y = max(0, y0 - 10)
@@ -467,7 +449,7 @@ class llama_cpp_instruct_adv:
             "required": {
                 "llama_model": ("LLAMACPPMODEL",),
                 "preset_prompt": (preset_tags, {"default": preset_tags[1]}),
-                "custom_prompt": ("STRING", {"default": "", "multiline": True, "placeholder": 'user_prompt\n\nFor preset hints marked with an "*", this will be used to fill the placeholder (e.g., Object names in BBox detection)\nOtherwise, this will override the preset prompts.'}),
+                "custom_prompt": ("STRING", {"default": "", "multiline": True, "placeholder": 'user_prompt\n\nFor preset hints marked with an "*", this will be used to fill the placeholder (e.g., Object names in BBox detection)\nRefine & Expand uses your text as the source prompt. Otherwise, this overrides the preset.'}),
                 "system_prompt": ("STRING", {"multiline": True, "default": ""}),
                 "inference_mode": (["one by one", "images", "video"], {
                     "default": "one by one",
@@ -499,6 +481,7 @@ class llama_cpp_instruct_adv:
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
+                "extra_pnginfo": "EXTRA_PNGINFO",
             },
             "optional": {
                 "parameters": ("LLAMACPPARAMS",),
@@ -531,11 +514,12 @@ class llama_cpp_instruct_adv:
 
     def process(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode,
                 max_frames, max_size, seed, force_offload, save_states, unique_id,
-                parameters=None, images=None, queue_handler=None):
+                parameters=None, images=None, queue_handler=None, extra_pnginfo=None):
         LLAMA_CPP_STORAGE.ensure_model(llama_model)
         try:
             return self._infer(llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode,
-                               max_frames, max_size, seed, save_states, unique_id, parameters, images)
+                               max_frames, max_size, seed, save_states, unique_id, parameters, images,
+                               _workflow_id(extra_pnginfo))
         finally:
             if force_offload:
                 LLAMA_CPP_STORAGE.clean()
@@ -550,7 +534,7 @@ class llama_cpp_instruct_adv:
                         cache.clear()
 
     def _infer(self, llama_model, preset_prompt, custom_prompt, system_prompt, inference_mode,
-               max_frames, max_size, seed, save_states, unique_id, parameters, images):
+               max_frames, max_size, seed, save_states, unique_id, parameters, images, workflow):
         if parameters is None:
             parameters = {
                 "max_tokens": 1024,
@@ -583,9 +567,11 @@ class llama_cpp_instruct_adv:
             # Subgraph IDs contain separators and cannot be cast directly to INT.
             name = str(unique_id)
             uid = int(name) if name.isdecimal() else 1000000 + zlib.crc32(name.encode())
-        key = str(uid)
+        key = _history_key(uid, workflow)
         video = inference_mode == "video"
-        system = ("请将输入的图片序列当做视频而不是静态帧序列, " if video else "") + system_prompt
+        system = system_prompt
+        if video and images is not None:
+            system = "请将输入的图片序列当做视频而不是静态帧序列, " + system
         history = []
         if save_states and LLAMA_CPP_STORAGE.sys_prompts.get(key) == system:
             history = list(LLAMA_CPP_STORAGE.messages.get(key, []))
@@ -593,22 +579,33 @@ class llama_cpp_instruct_adv:
             history.append({"role": "system", "content": system})
 
         text = custom_prompt
-        if not text.strip() or "*" in preset_prompt:
-            template = preset_prompts[preset_prompt].replace("@", "video" if video else "image")
+        template = preset_prompts[preset_prompt].replace("@", "video" if video else "image")
+        if preset_prompt == "Creative - Refine & Expand Prompt":
+            if not text.strip():
+                raise ValueError("Refine & Expand Prompt requires a non-empty custom_prompt.")
+            text = template + "\n\n" + custom_prompt
+        elif not text.strip() or "*" in preset_prompt:
             text = template.replace("#", custom_prompt.strip())
         user_text = {"type": "text", "text": text}
 
         def complete(content):
-            messages = [*history, {"role": "user", "content": content}]
+            if mm.processing_interrupted():
+                raise mm.InterruptProcessingException()
+            # Saved turns contain only strings. A backend may modify its request in place.
+            messages = [turn.copy() for turn in history]
+            messages.append({"role": "user", "content": content})
             result = LLAMA_CPP_STORAGE.llm.create_chat_completion(
                 messages=messages, seed=seed, **_parameters)
+            if mm.processing_interrupted():
+                raise mm.InterruptProcessingException()
             try:
                 reply = result["choices"][0]["message"]["content"]
             except (KeyError, IndexError, TypeError) as exc:
                 raise RuntimeError("llama.cpp returned no message content.") from exc
-            if not isinstance(reply, str) or not reply.strip():
+            reply = reply.removeprefix(": ").lstrip() if isinstance(reply, str) else ""
+            if not reply:
                 raise RuntimeError("Empty response content. Check context length and max_tokens.")
-            return reply.removeprefix(": ").lstrip()
+            return reply
 
         def media(frame, limit=None):
             if mm.processing_interrupted():
@@ -623,10 +620,14 @@ class llama_cpp_instruct_adv:
         else:
             if not LLAMA_CPP_STORAGE.loaded_files or not LLAMA_CPP_STORAGE.loaded_files[1]:
                 raise ValueError("Image input requires mmproj. Select AUTO or the matching projector.")
+            if getattr(images, "ndim", None) != 4:
+                raise ValueError("Expected IMAGE batch with shape [N,H,W,C].")
             if len(images) == 0:
                 raise ValueError("The image batch contains no frames.")
+            if not images.shape[1] or not images.shape[2] or images.shape[3] not in (1, 3, 4):
+                raise ValueError("IMAGE requires positive height and width, and 1, 3 or 4 channels.")
             if inference_mode == "one by one":
-                out2 = [complete([user_text, media(frame)]) for frame in cqdm(images)]
+                out2 = [complete([user_text.copy(), media(frame)]) for frame in cqdm(images)]
                 out1 = out2[0] if len(out2) == 1 else "\n\n".join(
                     f"====== Image {i} ======\n\n{value}" for i, value in enumerate(out2, 1))
             else:
@@ -663,8 +664,8 @@ class llama_cpp_parameters:
                 "mirostat_eta": ("FLOAT", {"default": 0.1, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "mirostat_tau": ("FLOAT", {"default": 5.0, "min": 0.0, "max": 10.0, "step": 0.01}),
                 "state_uid": ("INT", {
-                    "default": -1, "min": -1, "max": 999999, "step": 1,
-                    "tooltip": "Use a specific ID to save the conversation state.\n(-1 = use node's unique_id)"
+                    "default": -1, "min": -1, "max": 0x1FFFFFFFFFFFFF, "step": 1,
+                    "tooltip": "Share a conversation ID within this workflow.\n(-1 = use node's unique_id)"
                 }),
             }
         }
@@ -686,10 +687,11 @@ class llama_cpp_clean_states:
             "required": {
                 "any": (any_type,),
                 "state_uid": ("INT", {
-                    "default": -1, "min": -1, "max": 999999, "step": 1,
-                    "tooltip": "Clear the saved state for a specific ID (-1 = clear all)"
+                    "default": -1, "min": -1, "max": 0x1FFFFFFFFFFFFF, "step": 1,
+                    "tooltip": "Clear a saved ID in this workflow (-1 = clear all IDs in this workflow)"
                 }),
             },
+            "hidden": {"extra_pnginfo": "EXTRA_PNGINFO"},
         }
     
     RETURN_TYPES = (any_type,)
@@ -697,9 +699,9 @@ class llama_cpp_clean_states:
     FUNCTION = "process"
     CATEGORY = "llama-cpp-vlm"
     
-    def process(self, any, state_uid):
+    def process(self, any, state_uid, extra_pnginfo=None):
         print(f"[llama-cpp_vlm] Cleaning up saved states {state_uid}...")
-        LLAMA_CPP_STORAGE.clean_state(state_uid)
+        LLAMA_CPP_STORAGE.clean_state(state_uid, _workflow_id(extra_pnginfo))
         return (any,)
 
 class llama_cpp_unload_model:
@@ -720,6 +722,26 @@ class llama_cpp_unload_model:
         print("[llama-cpp_vlm] Unloading llama model...")
         LLAMA_CPP_STORAGE.clean()
         return (any,)
+
+def _image_frames(batches):
+    """Flatten only the IMAGE batch axis, keeping one NHWC tensor per frame."""
+    frames = []
+    for batch in batches:
+        if getattr(batch, "ndim", None) == 3:
+            batch = batch.unsqueeze(0)
+        if (getattr(batch, "ndim", None) != 4 or not all(batch.shape)
+                or batch.shape[-1] not in (1, 3, 4)):
+            raise ValueError("Expected a non-empty IMAGE [N,H,W,C] with 1, 3 or 4 channels.")
+        frames.extend(batch[i:i+1] for i in range(len(batch)))
+    if not frames:
+        raise ValueError("The IMAGE batch contains no frames.")
+    return frames
+
+
+def _last_or_index(items, i):
+    # ComfyUI repeats the final linked value when a parameter list is shorter.
+    return items[min(i, len(items) - 1)]
+
 
 class json_to_bbox:
     @classmethod
@@ -747,77 +769,65 @@ class json_to_bbox:
     CATEGORY = "llama-cpp-vlm"
     
     def process(self, json, mode, label, image=None):
-        mode = mode[0]
-        label = label[0]
-
-        flat_images_list = []
-        original_structure = []
-    
-        if image is not None:
-            for img_batch in image:
-                if img_batch.ndim == 3:
-                    flat_images_list.append(img_batch.unsqueeze(0))
-                    original_structure.append(1)
-                else:
-                    count = img_batch.shape[0]
-                    original_structure.append(count)
-                    for n in range(count):
-                        flat_images_list.append(img_batch[n:n+1])
-        
-        total_images = len(flat_images_list)
-        output_bboxes = []
-        processed_flat_results = []
-        if total_images == 1 and len(json) > 1:
-            original_structure = [1] * len(json)
-        elif total_images > 1 and len(json) != total_images:
+        frames = _image_frames(image) if image is not None else []
+        if not mode or not label or (frames and not json):
+            raise ValueError("Expected JSON, mode and label inputs for each image.")
+        if len(frames) > 1 and len(json) != len(frames):
             raise ValueError("Expected one JSON per image. Connect output_list in one by one mode.")
 
-        for i, j in enumerate(json):
-            bboxes = parse_json(j)
-            if isinstance(bboxes, dict) and "bbox_2d" in bboxes:
-                bboxes = [bboxes]
-            if not isinstance(bboxes, list) or not all(
-                    isinstance(box, dict) and isinstance(box.get("bbox_2d"), list)
-                    and len(box["bbox_2d"]) == 4 for box in bboxes):
-                raise ValueError("Expected a list of objects with bbox_2d: [x1, y1, x2, y2].")
-            if label:
-                bboxes = [box for box in bboxes if box.get("label", box.get("text_content")) == label]
-
-            if total_images > 0:
-                curr_idx = i if i < total_images else (total_images - 1)
-                curr_img = flat_images_list[curr_idx]
-                
+        output_bboxes, previews = [], []
+        for i, document in enumerate(json):
+            # Match ComfyUI's list mapping: repeat the last item of a shorter input.
+            selected_mode = _last_or_index(mode, i)
+            selected_label = _last_or_index(label, i)
+            try:
+                boxes = parse_json(document)
+            except ValueError as exc:
+                raise ValueError(f"Image {i + 1}: {exc}") from exc
+            if isinstance(boxes, dict) and "bbox_2d" in boxes:
+                boxes = [boxes]
+            if not isinstance(boxes, list):
+                raise ValueError(f"Image {i + 1}: expected a list of objects with bbox_2d.")
+            filtered = []
+            for j, box in enumerate(boxes, 1):
+                coords = box.get("bbox_2d") if isinstance(box, dict) else None
+                if not isinstance(coords, list) or len(coords) != 4:
+                    raise ValueError(f"Image {i + 1}, box {j}: expected bbox_2d: [x1, y1, x2, y2].")
                 try:
-                    res_img = draw_bbox(curr_img[0], bboxes, mode)
-                    if res_img.ndim == 3:
-                        res_img = res_img.unsqueeze(0)
-                    elif res_img.ndim == 4 and res_img.shape[0] > 1:
-                        res_img = res_img[0:1]
-                        
-                    processed_flat_results.append(res_img)
-                except Exception as e:
-                    print(f"Error drawing on image {curr_idx}: {e}")
-                    processed_flat_results.append(curr_img)
-                    
-            if mode in ["Qwen3-VL", "Qwen2.5-VL"]:
-                if total_images == 0:
+                    if any(isinstance(x, bool) for x in coords):
+                        raise ValueError
+                    numbers = [_finite_float(x) for x in coords]
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"Image {i + 1}, box {j}: invalid bbox_2d coordinate.") from exc
+                name = box.get("label")
+                if name is None or name == "":
+                    name = box.get("text_content") or "bbox"
+                name = str(name)
+                if not selected_label or name == selected_label:
+                    filtered.append({"label": name, "bbox_2d": numbers})
+
+            frame = _last_or_index(frames, i) if frames else None
+            if selected_mode in ("Qwen3-VL", "Qwen2.5-VL"):
+                if frame is None:
                     raise ValueError("Image required for Qwen mode")
-                curr_idx = i if i < total_images else (total_images - 1)
-                bbox = qwen3bbox(flat_images_list[curr_idx][0], bboxes)
+                bbox = qwen3bbox(frame[0], filtered)
             else:
-                bbox = [tuple(item["bbox_2d"]) for item in bboxes]
-                
+                bbox = [tuple(item["bbox_2d"]) for item in filtered]
             output_bboxes.append(bbox)
-            
-        restructured_images_list = []
-        cursor = 0
-        for count in original_structure:
-            chunk = processed_flat_results[cursor : cursor + count]
-            if chunk:
-                restructured_images_list.append(torch.cat(chunk, dim=0))
-            cursor += count
-            
-        return (output_bboxes, restructured_images_list)
+            # Both outputs are lists. Rebatching just the images would pair
+            # later detections with frame zero in downstream mapped nodes.
+            if frame is not None:
+                # Keep empty and annotated previews stackable even for RGBA
+                # and grayscale inputs. Never draw on the original IMAGE.
+                if filtered:
+                    preview = draw_bbox(frame[0], filtered, selected_mode).to(frame)
+                elif frame.shape[-1] == 1:
+                    preview = frame.expand(-1, -1, -1, 3).contiguous()
+                else:
+                    preview = frame[..., :3]
+                previews.append(preview)
+        return (output_bboxes, previews)
+
 
 class SEG:
     def __init__(self, cropped_image, cropped_mask, confidence, crop_region, bbox, label, control_net_wrapper=None):
@@ -839,7 +849,11 @@ def valid_regions(bboxes, width, height, dilation):
         if not isinstance(box, (tuple, list, np.ndarray)) or len(box) != 4:
             continue
         try:
-            x1, y1, x2, y2 = map(int, box)
+            left, top, right, bottom = map(_finite_float, box)
+            if left >= right or top >= bottom:
+                continue
+            x1, y1 = math.floor(left), math.floor(top)
+            x2, y2 = math.ceil(right), math.ceil(bottom)
         except (TypeError, ValueError, OverflowError):
             continue
         x1, y1, x2, y2 = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
@@ -850,7 +864,14 @@ def valid_regions(bboxes, width, height, dilation):
         yield (x1, y1, x2, y2), crop
 
 
-class bbox_to_segs:
+class _RegionMapper:
+    # Comfy maps lists, not the frames inside an IMAGE tensor. Pair the two
+    # axes here so a direct wire from the original batch cannot reuse frame 0.
+    INPUT_IS_LIST = True
+    OUTPUT_IS_LIST = (True,)
+    FUNCTION = "process"
+    CATEGORY = "llama-cpp-vlm"
+
     @classmethod
     def INPUT_TYPES(s):
         return {
@@ -861,12 +882,33 @@ class bbox_to_segs:
                 "feather": ("INT", {"default": 0, "min": 0, "max": 100, "step": 1}),
             }
         }
-    
-    RETURN_TYPES = ("SEGS",)
-    FUNCTION = "process"
-    CATEGORY = "llama-cpp-vlm"
-    
+
     def process(self, bboxes, image, dilation, feather):
+        # Preserve direct Python calls with one tensor and scalar settings.
+        direct = not isinstance(image, (list, tuple))
+        if direct:
+            bboxes, image, dilation, feather = [bboxes], [image], [dilation], [feather]
+        frames = _image_frames(image)
+        if direct and len(frames) != 1:
+            raise ValueError("For multiple frames pass list inputs as in ComfyUI.")
+        if not bboxes or not dilation or not feather:
+            raise ValueError("Expected BBOX, dilation and feather inputs.")
+        if len(bboxes) != len(frames) and min(len(bboxes), len(frames)) != 1:
+            raise ValueError(f"Cannot match {len(bboxes)} BBOX groups to {len(frames)} IMAGE frames.")
+        for name, values, limit in (("dilation", dilation, 200), ("feather", feather, 100)):
+            if any(type(v) is not int or not 0 <= v <= limit for v in values):
+                raise ValueError(f"{name} must be an integer from 0 to {limit}.")
+        count = max(map(len, (frames, bboxes, dilation, feather)))
+        results = [self._single(_last_or_index(bboxes, i), _last_or_index(frames, i),
+                                _last_or_index(dilation, i), _last_or_index(feather, i))
+                   for i in range(count)]
+        return (results[0] if direct else results,)
+
+
+class bbox_to_segs(_RegionMapper):
+    RETURN_TYPES = ("SEGS",)
+
+    def _single(self, bboxes, image, dilation, feather):
         _, height, width, _ = image.shape
         segs = []
         for box, region in valid_regions(bboxes, width, height, dilation):
@@ -877,37 +919,24 @@ class bbox_to_segs:
             if feather:
                 mask = gaussian_filter(mask, sigma=feather)
             segs.append(SEG(
-                cropped_image=image[:1, top:bottom, left:right, :].contiguous(),
+                cropped_image=image[:, top:bottom, left:right, :].contiguous(),
                 cropped_mask=mask, confidence=np.array([0.9], dtype=np.float32),
                 crop_region=region, bbox=np.array(box, dtype=np.float32), label="bbox"))
-        return (((height, width), segs),)
+        return (height, width), segs
 
 
-class bbox_to_mask:
-    @classmethod
-    def INPUT_TYPES(s):
-        return {
-            "required": {
-                "bboxes": ("BBOX",),
-                "image": ("IMAGE",),
-                "dilation": ("INT", {"default": 10, "min": 0, "max": 200, "step": 1}),
-                "feather": ("INT", {"default": 0, "min": 0, "max": 100, "step": 1}),
-            }
-        }
-    
+class bbox_to_mask(_RegionMapper):
     RETURN_TYPES = ("MASK",)
     RETURN_NAMES = ("mask",)
-    FUNCTION = "process"
-    CATEGORY = "llama-cpp-vlm"
-    
-    def process(self, bboxes, image, dilation, feather):
+
+    def _single(self, bboxes, image, dilation, feather):
         _, height, width, _ = image.shape
         mask = np.zeros((height, width), dtype=np.float32)
         for _, (left, top, right, bottom) in valid_regions(bboxes, width, height, dilation):
             mask[top:bottom, left:right] = 1
         if feather:
             mask = gaussian_filter(mask, sigma=feather)
-        return (torch.from_numpy(mask).to(image.device).unsqueeze(0),)
+        return torch.from_numpy(mask).to(image.device).unsqueeze(0)
 
 
 class bboxes_to_bbox:
@@ -972,13 +1001,17 @@ class parse_json_node:
     
     def process(self, input, key=None, default=None):
         value = get_nested_value(parse_json(input), key, default)
-        text = "" if value is None else str(value)
+        if isinstance(value, (list, dict)):
+            # The STRING output can itself feed another JSON consumer.
+            text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        else:
+            text = "" if value is None else str(value)
         try:
             integer = int(value)
         except (ValueError, TypeError, OverflowError):
             integer = 0
         try:
-            number = float(value)
+            number = _finite_float(value)
         except (ValueError, TypeError, OverflowError):
             number = 0.0
         boolean = (value.strip().casefold() in ("true", "1", "yes", "on")
@@ -992,8 +1025,8 @@ def get_nested_value(data, dotted_key, default=None):
     for part in dotted_key.split("."):
         if isinstance(data, str):
             try:
-                data = json.loads(data)
-            except json.JSONDecodeError:
+                data = parse_json(data)
+            except ValueError:
                 return default
         if isinstance(data, dict) and part in data:
             data = data[part]

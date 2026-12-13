@@ -1,96 +1,63 @@
+"""Read just a GGUF v2/v3 block count without decoding tokenizer payloads."""
+import os
 import struct
 
-def read_u32(f):
-    return struct.unpack("<I", f.read(4))[0]
 
+# GGUF scalar type codes, in order: integers, float, bool, string, array,
+# 64-bit integers and double. Strings and arrays are length-prefixed.
+_SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i",
+            6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 
-def read_u64(f):
-    return struct.unpack("<Q", f.read(8))[0]
-
-
-def read_string(f):
-    ln = read_u64(f)
-    return f.read(ln).decode("utf-8")
-
-
-def read_value(f):
-    vtype = read_u32(f)
-
-    # GGUF value types
-    if vtype == 0:   # uint8
-        return struct.unpack("<B", f.read(1))[0]
-    if vtype == 1:   # int8
-        return struct.unpack("<b", f.read(1))[0]
-    if vtype == 2:   # uint16
-        return struct.unpack("<H", f.read(2))[0]
-    if vtype == 3:   # int16
-        return struct.unpack("<h", f.read(2))[0]
-    if vtype == 4:   # uint32
-        return struct.unpack("<I", f.read(4))[0]
-    if vtype == 5:   # int32
-        return struct.unpack("<i", f.read(4))[0]
-    if vtype == 6:   # float32
-        return struct.unpack("<f", f.read(4))[0]
-    if vtype == 7:   # bool
-        return struct.unpack("<?", f.read(1))[0]
-    if vtype == 8:   # string
-        return read_string(f)
-    if vtype == 9:   # array
-        atype = read_u32(f)
-        count = read_u64(f)
-        return [read_value_of_type(f, atype) for _ in range(count)]
-    if vtype == 10:  # uint64
-        return struct.unpack("<Q", f.read(8))[0]
-    if vtype == 11:  # int64
-        return struct.unpack("<q", f.read(8))[0]
-    if vtype == 12:  # float64
-        return struct.unpack("<d", f.read(8))[0]
-
-    raise ValueError(f"Unknown value type {vtype}")
-
-
-def read_value_of_type(f, atype):
-    # same mapping as above but without extra type code
-    if atype == 0:
-        return struct.unpack("<B", f.read(1))[0]
-    if atype == 1:
-        return struct.unpack("<b", f.read(1))[0]
-    if atype == 2:
-        return struct.unpack("<H", f.read(2))[0]
-    if atype == 3:
-        return struct.unpack("<h", f.read(2))[0]
-    if atype == 4:
-        return struct.unpack("<I", f.read(4))[0]
-    if atype == 5:
-        return struct.unpack("<i", f.read(4))[0]
-    if atype == 6:
-        return struct.unpack("<f", f.read(4))[0]
-    if atype == 7:
-        return struct.unpack("<?", f.read(1))[0]
-    if atype == 8:
-        return read_string(f)
-    if atype == 10:
-        return struct.unpack("<Q", f.read(8))[0]
-    if atype == 11:
-        return struct.unpack("<q", f.read(8))[0]
-    if atype == 12:
-        return struct.unpack("<d", f.read(8))[0]
-
-    raise ValueError(f"Unknown array item type {atype}")
 
 def get_layer_count(path):
     with open(path, "rb") as f:
-        if f.read(4) != b"GGUF":
-            raise ValueError("This is not a GGUF file!")
-            
-        version = read_u32(f)
-        tensor_count = read_u64(f)
-        kv_count = read_u64(f)
-        # Stop at the first layer count, before large token arrays. If it is
-        # missing, let the existing loader use its conservative fallback.
-        for _ in range(kv_count):
-            key = read_string(f)
-            value = read_value(f)
-            if key.lower().endswith(".block_count") and isinstance(value, int) and value > 0:
-                return value
+        size = os.fstat(f.fileno()).st_size
+
+        def take(n):
+            data = f.read(n)
+            if len(data) != n:
+                raise ValueError("Truncated GGUF metadata. Check the model download.")
+            return data
+
+        def integer(width):
+            return int.from_bytes(take(width), "little")
+
+        def skip(n):
+            if n > size - f.tell():
+                raise ValueError("Invalid GGUF metadata length. Check the model download.")
+            f.seek(n, os.SEEK_CUR)
+
+        def skip_array():
+            kind, count = integer(4), integer(8)
+            if kind == 8:
+                for _ in range(count):
+                    skip(integer(8))
+            elif kind in _SCALARS:
+                skip(count * struct.calcsize("<" + _SCALARS[kind]))
+            else:
+                raise ValueError(f"Unsupported GGUF array type {kind}.")
+
+        if take(4) != b"GGUF":
+            raise ValueError("Expected a GGUF model.")
+        version = integer(4)
+        if version not in (2, 3):
+            raise ValueError(f"Unsupported GGUF version {version}.")
+        skip(8)  # Tensor count.
+        for _ in range(integer(8)):
+            length = integer(8)
+            if length > 65535:
+                raise ValueError("Invalid GGUF key length.")
+            key = take(length)
+            kind = integer(4)
+            if kind == 8:
+                skip(integer(8))
+            elif kind == 9:
+                skip_array()
+            elif kind in _SCALARS:
+                fmt = "<" + _SCALARS[kind]
+                value, = struct.unpack(fmt, take(struct.calcsize(fmt)))
+                if key.lower().endswith(b".block_count") and type(value) is int and value > 0:
+                    return value
+            else:
+                raise ValueError(f"Unsupported GGUF metadata type {kind}.")
     return None
